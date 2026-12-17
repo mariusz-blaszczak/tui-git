@@ -47,11 +47,7 @@ func TestLayoutWrapsWithoutLosingText(t *testing.T) {
 		if w := ansi.StringWidth(row); w != 37 {
 			t.Fatalf("row width %d: %q", w, row)
 		}
-		plain := ansi.Strip(row)
-		if i := strings.Index(plain, "│"); i >= 0 {
-			plain = plain[i+len("│"):]
-		}
-		got.WriteString(plain)
+		got.WriteString(ansi.Strip(row))
 	}
 	squash := func(s string) string { return strings.ReplaceAll(s, " ", "") }
 	if !strings.Contains(squash(got.String()), squash(long)) {
@@ -235,4 +231,74 @@ func TestUIFocusedDiffIsMaximised(t *testing.T) {
 	}
 	press(m, "l", "enter") // unstaging from the diff keeps the layout valid
 	checkScreen(t, m)
+}
+
+func TestGapBetweenHunksIsMarked(t *testing.T) {
+	f := newFixture(t, true)
+	var s strings.Builder
+	for i := range 40 {
+		fmt.Fprintln(&s, "- item", i)
+	}
+	f.write("b.txt", s.String())
+	f.git("add", "b.txt")
+	f.git("commit", "-qm", "items")
+	f.write("b.txt", strings.NewReplacer("item 1\n", "item one\n", "item 30\n", "item thirty\n").Replace(s.String()))
+	lines, _ := rendered(f, f.expect("M b.txt |").Unstaged[0], false)
+	out := ansi.Strip(strings.Join(lines, "\n"))
+	if strings.Count(out, "⋯") != 1 || strings.HasPrefix(out, "⋯") {
+		t.Errorf("want one marker between the hunks:\n%s", out)
+	}
+	if strings.Contains(out, "│") {
+		t.Errorf("line number gutter is back:\n%s", out)
+	}
+}
+
+func TestUICopyPath(t *testing.T) {
+	copied := ""
+	old := copyToClipboard
+	copyToClipboard = func(s string) error { copied = s; return nil }
+	defer func() { copyToClipboard = old }()
+
+	f := newFixture(t, true)
+	m := newUI(f)
+	press(m, "y") // nothing selected
+	if copied != "" {
+		t.Fatalf("copied %q", copied)
+	}
+	f.write("dir/zażółć x.txt", "1\n")
+	drive(m, m.fetchStatus())
+	for _, keys := range [][]string{{"y"}, {"l", "y"}} { // from the list and from the diff
+		copied = ""
+		press(m, keys...)
+		if copied != "dir/zażółć x.txt" {
+			t.Errorf("%v copied %q", keys, copied)
+		}
+		if !strings.Contains(checkScreen(t, m), "Copied dir/zażółć x.txt") {
+			t.Errorf("%v: no confirmation in the footer", keys)
+		}
+	}
+	press(m, "h")
+	if strings.Contains(checkScreen(t, m), "Copied") {
+		t.Error("notice did not go away")
+	}
+}
+
+func TestUISwitchList(t *testing.T) {
+	f := newFixture(t, true)
+	f.write("a.go", "x\n")
+	m := newUI(f)
+	press(m, "w") // the staged list is empty, so the selection stays
+	if m.section != Unstaged {
+		t.Error("moved to an empty list")
+	}
+	f.write("b.txt", "2\n")
+	f.git("add", "b.txt")
+	drive(m, m.fetchStatus())
+	for _, want := range []string{"b.txt", "a.go"} {
+		press(m, "w")
+		if e := m.selected(); e == nil || e.Path != want || m.key.entry.Path != want {
+			t.Errorf("selected %v, want %s", e, want)
+		}
+		checkScreen(t, m)
+	}
 }

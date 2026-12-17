@@ -280,6 +280,17 @@ var moveToTrash = func(path string) error {
 	return nil
 }
 
+// copyToClipboard is a variable so that tests do not touch the real clipboard.
+var copyToClipboard = func(text string) error {
+	cmd := exec.Command("/usr/bin/pbcopy")
+	cmd.Env = append(os.Environ(), "LC_ALL=en_US.UTF-8") // otherwise non-ASCII text may get mangled
+	cmd.Stdin = strings.NewReader(text)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("copying to the clipboard failed: %w", err)
+	}
+	return nil
+}
+
 func (r *Repo) Merging() bool {
 	_, err := r.run(nil, "rev-parse", "-q", "--verify", "MERGE_HEAD")
 	return err == nil

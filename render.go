@@ -13,9 +13,9 @@ import (
 
 var deltaArgs = []string{
 	"--no-gitconfig", "--paging=never", "--light", "--true-color=always",
-	"--syntax-theme=GitHub", "--line-numbers", "--tabs=4", "--width=80",
+	"--syntax-theme=GitHub", "--tabs=4", "--width=80",
 	"--line-fill-method=ansi", "--file-style=omit",
-	"--hunk-header-style=syntax", "--hunk-header-decoration-style=omit",
+	"--hunk-header-style=#1e66f5 #e6e9ef", "--hunk-header-decoration-style=omit",
 	"--minus-style=syntax #ffebe9", "--minus-emph-style=syntax #ffb3ad",
 	"--plus-style=syntax #e2f7e6", "--plus-emph-style=syntax #9be0aa",
 	"--minus-empty-line-marker-style=normal #ffebe9",
@@ -29,7 +29,7 @@ func renderDiff(ctx context.Context, e Entry, raw []byte) ([]string, error) {
 		return []string{note}, nil
 	}
 	cmd := exec.CommandContext(ctx, "delta", deltaArgs...)
-	cmd.Stdin = bytes.NewReader(sanitize(raw))
+	cmd.Stdin = bytes.NewReader(labelHunks(sanitize(raw)))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -71,6 +71,21 @@ func diffNote(e Entry, raw []byte) string {
 	return "No changes to show"
 }
 
+var bareHunkRe = regexp.MustCompile(`(?m)^@@+ -.* @@+$`)
+
+// labelHunks marks the gap before hunks for which git names no enclosing
+// function. Without it the gap would look like an empty line of the file.
+func labelHunks(raw []byte) []byte {
+	return bareHunkRe.ReplaceAllFunc(raw, func(h []byte) []byte {
+		for _, start := range []string{" -0,0 ", " -1,", " -1 ", " +0,0 "} { // nothing is skipped
+			if bytes.Contains(h, []byte(start)) {
+				return h
+			}
+		}
+		return append(bytes.Clone(h), " ⋯"...)
+	})
+}
+
 // sanitize removes control characters that could corrupt the screen.
 func sanitize(b []byte) []byte {
 	b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
@@ -92,13 +107,12 @@ func cleanName(s string) string {
 }
 
 var (
-	fillRe   = regexp.MustCompile(`(\x1b\[48;[0-9;]*m)\x1b\[0?K`)
-	eraseRe  = regexp.MustCompile(`\x1b\[[0-9]*K`)
-	gutterRe = regexp.MustCompile(`^ *\d* *⋮ *\d* *│`)
+	fillRe  = regexp.MustCompile(`(\x1b\[48;[0-9;]*m)\x1b\[0?K`)
+	eraseRe = regexp.MustCompile(`\x1b\[[0-9]*K`)
 )
 
-// layoutLines wraps delta output to width. Each row carries its own colours,
-// is exactly width cells wide, and continuation rows skip the number gutter.
+// layoutLines wraps delta output to width. Each row carries its own colours and
+// is exactly width cells wide.
 func layoutLines(lines []string, width int) []string {
 	if width < 1 {
 		return nil
@@ -111,23 +125,14 @@ func layoutLines(lines []string, width int) []string {
 		}
 		line = eraseRe.ReplaceAllString(line, "")
 		total := ansi.StringWidth(line)
-		gutter := ansi.StringWidth(gutterRe.FindString(ansi.Strip(line)))
-		if gutter > width/2 {
-			gutter = 0
-		}
 		for start, first := 0, true; first || start < total; first = false {
-			indent := 0
-			if !first {
-				indent = gutter
-			}
-			end := start + width - indent
-			part := ansi.Cut(line, start, end)
+			part := ansi.Cut(line, start, start+width)
 			pw := ansi.StringWidth(part)
 			if pw == 0 && start < total {
 				break // a wide character that cannot fit
 			}
-			pad := max(0, width-indent-pw)
-			rows = append(rows, strings.Repeat(" ", indent)+part+"\x1b[0m"+fill+strings.Repeat(" ", pad)+"\x1b[0m")
+			pad := max(0, width-pw)
+			rows = append(rows, part+"\x1b[0m"+fill+strings.Repeat(" ", pad)+"\x1b[0m")
 			start += pw
 		}
 	}

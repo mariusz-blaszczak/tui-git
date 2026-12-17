@@ -72,6 +72,7 @@ type model struct {
 	listTop   [2]int
 	confirm   *Entry
 	errorText string
+	notice    string // shown in the footer until the next key press
 	busy      bool
 
 	key       *diffKey // what the diff panel shows or is loading
@@ -290,6 +291,7 @@ func (m *model) handleKey(key string) tea.Cmd {
 	if key == "ctrl+c" {
 		return tea.Quit
 	}
+	m.notice = ""
 	if m.errorText != "" {
 		m.errorText = ""
 		return nil
@@ -326,10 +328,18 @@ func (m *model) handleKey(key string) tea.Cmd {
 		m.inDiff = m.selected() != nil
 	case "h", "left", "esc":
 		m.inDiff = false
-	case "tab":
+	case "w", "tab":
 		if len(m.list(1-m.section)) > 0 {
 			m.section, m.inDiff = 1-m.section, false
 			return m.syncDiff(false)
+		}
+	case "y":
+		if e := m.selected(); e != nil {
+			if err := copyToClipboard(e.Path); err != nil {
+				m.errorText = err.Error()
+			} else {
+				m.notice = "Copied " + cleanName(e.Path)
+			}
 		}
 	case "f":
 		if m.truncated {
@@ -442,6 +452,9 @@ func (m *model) View() string {
 	}
 	header := " " + cleanName(m.status.Branch) + "  " + cleanName(m.repo.Root)
 	footer := m.help()
+	if m.notice != "" {
+		footer = " " + m.notice
+	}
 	if m.statusErr != nil {
 		footer = " " + cleanOutput(m.statusErr.Error())
 		footer = strings.ReplaceAll(footer, "\n", " ")
@@ -468,7 +481,7 @@ func (m *model) View() string {
 }
 
 func (m *model) help() string {
-	parts := []string{"hjkl/tab move"}
+	parts := []string{"hjkl move", "w switch list"}
 	if m.inDiff {
 		parts = []string{"jk scroll", "h back"}
 	}
@@ -484,6 +497,9 @@ func (m *model) help() string {
 		all = "a unstage all"
 	}
 	parts = append(parts, all, "c commit")
+	if m.selected() != nil {
+		parts = append(parts, "y copy path")
+	}
 	if m.truncated {
 		parts = append(parts, "f full diff")
 	}
