@@ -1,0 +1,238 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func rendered(f *fixture, e Entry, full bool) ([]string, bool) {
+	f.Helper()
+	raw, truncated, err := f.RawDiff(context.Background(), e, full)
+	f.ok(err)
+	lines, err := renderDiff(context.Background(), e, raw)
+	f.ok(err)
+	return lines, truncated
+}
+
+func TestRenderHighlightsWords(t *testing.T) {
+	f := newFixture(t, true)
+	f.write("a.go", "package main\n\nfunc main() {\n\tx := 2\n}\n")
+	lines, _ := rendered(f, f.expect("M a.go |").Unstaged[0], false)
+	out := strings.Join(lines, "\n")
+	for _, want := range []string{"48;2;255;179;173", "48;2;155;224;170"} { // word-level backgrounds
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in %q", want, out)
+		}
+	}
+	for _, row := range layoutLines(lines, 40) {
+		if w := ansi.StringWidth(row); w != 40 {
+			t.Errorf("row width %d: %q", w, row)
+		}
+	}
+}
+
+func TestLayoutWrapsWithoutLosingText(t *testing.T) {
+	f := newFixture(t, true)
+	long := strings.Repeat("zażółć日本 ", 40)
+	f.write("b.txt", long+"\n")
+	lines, _ := rendered(f, f.expect("M b.txt |").Unstaged[0], false)
+	var got strings.Builder
+	for _, row := range layoutLines(lines, 37) {
+		if w := ansi.StringWidth(row); w != 37 {
+			t.Fatalf("row width %d: %q", w, row)
+		}
+		plain := ansi.Strip(row)
+		if i := strings.Index(plain, "│"); i >= 0 {
+			plain = plain[i+len("│"):]
+		}
+		got.WriteString(plain)
+	}
+	squash := func(s string) string { return strings.ReplaceAll(s, " ", "") }
+	if !strings.Contains(squash(got.String()), squash(long)) {
+		t.Fatalf("text lost: %q", got.String())
+	}
+}
+
+func TestNotesAndTruncation(t *testing.T) {
+	f := newFixture(t, true)
+	f.write("bin", "\x00\x01\x02")
+	f.write("empty", "")
+	f.write("esc", "\x1b[2Jboom\n")
+	f.write("huge", strings.Repeat("line\n", 20000))
+	st := f.expect("? bin, ? empty, ? esc, ? huge |")
+	for i, want := range []string{"Binary file", "Empty file"} {
+		if l, _ := rendered(f, st.Unstaged[i], false); len(l) != 1 || l[0] != want {
+			t.Errorf("note = %q, want %q", l, want)
+		}
+	}
+	if l, _ := rendered(f, st.Unstaged[2], false); strings.Contains(strings.Join(l, ""), "\x1b[2J") {
+		t.Error("escape sequence leaked to the terminal")
+	}
+	l, truncated := rendered(f, st.Unstaged[3], false)
+	if !truncated || len(l) > previewLines {
+		t.Errorf("truncated=%v lines=%d", truncated, len(l))
+	}
+	if l, truncated = rendered(f, st.Unstaged[3], true); truncated || len(l) < 20000 {
+		t.Errorf("full: truncated=%v lines=%d", truncated, len(l))
+	}
+	f.ok(os.Chmod(f.Root+"/b.txt", 0o755))
+	st, err := f.Status()
+	f.ok(err)
+	if l, _ := rendered(f, st.Unstaged[0], false); !strings.Contains(l[0], "100644 → 100755") {
+		t.Errorf("mode note = %q", l)
+	}
+}
+
+// drive runs commands synchronously; timers are dropped.
+func drive(m *model, cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	switch msg := cmd().(type) {
+	case tickMsg, nil:
+	case tea.BatchMsg:
+		for _, c := range msg {
+			drive(m, c)
+		}
+	default:
+		_, next := m.Update(msg)
+		drive(m, next)
+	}
+}
+
+func press(m *model, keys ...string) {
+	for _, k := range keys {
+		msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
+		switch k {
+		case "enter":
+			msg = tea.KeyMsg{Type: tea.KeyEnter}
+		case "tab":
+			msg = tea.KeyMsg{Type: tea.KeyTab}
+		}
+		_, cmd := m.Update(msg)
+		drive(m, cmd)
+	}
+}
+
+func newUI(f *fixture) *model {
+	m := newModel(f.Repo)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	drive(m, m.Init())
+	return m
+}
+
+func checkScreen(t *testing.T, m *model) string {
+	t.Helper()
+	v := m.View()
+	rows := strings.Split(v, "\n")
+	if len(rows) != m.height {
+		t.Errorf("%d rows, want %d", len(rows), m.height)
+	}
+	for _, r := range rows {
+		if w := ansi.StringWidth(r); w != m.width {
+			t.Errorf("row width %d, want %d: %q", w, m.width, ansi.Strip(r))
+		}
+	}
+	return ansi.Strip(v)
+}
+
+func TestUIStageDiscardFlow(t *testing.T) {
+	f := newFixture(t, true)
+	m := newUI(f)
+	if !strings.Contains(checkScreen(t, m), "working tree clean") {
+		t.Error("clean message missing")
+	}
+	f.write("a.go", "package main\n")
+	f.write("b.txt", "2\n")
+	f.write("new.txt", "n\n")
+	drive(m, m.fetchStatus())
+	if !strings.Contains(checkScreen(t, m), "Unstaged (3)") {
+		t.Error("refresh missed the changes")
+	}
+	press(m, "j", "enter") // stage b.txt; the selection moves to the next file
+	f.expect("M a.go, ? new.txt | M b.txt")
+	if e := m.selected(); e == nil || e.Path != "new.txt" {
+		t.Errorf("selected %v", e)
+	}
+	press(m, "j", "enter") // down crosses into the staged list; unstage
+	f.expect("M a.go, M b.txt, ? new.txt |")
+	press(m, "g", "D")
+	if !strings.Contains(checkScreen(t, m), "cannot be undone") {
+		t.Error("no confirmation")
+	}
+	press(m, "n")
+	f.expect("M a.go, M b.txt, ? new.txt |")
+	press(m, "D", "y")
+	f.expect("M b.txt, ? new.txt |")
+	press(m, "G", "D", "y", "a")
+	f.expect("| M b.txt")
+	press(m, "a") // the selection is in the staged list now
+	f.expect("M b.txt |")
+	press(m, "a")
+	f.expect("| M b.txt")
+	press(m, "D")
+	if !strings.Contains(checkScreen(t, m), "unstage the file") {
+		t.Error("discard of a staged file must explain itself")
+	}
+}
+
+func TestUIRefreshKeepsPosition(t *testing.T) {
+	f := newFixture(t, true)
+	var s strings.Builder
+	for i := range 200 {
+		fmt.Fprintln(&s, "line", i)
+	}
+	f.write("b.txt", s.String())
+	m := newUI(f)
+	press(m, "l")
+	for range 30 {
+		press(m, "j")
+	}
+	f.write("a.go", "changed\n") // appears above the selected file
+	f.write("b.txt", s.String()+"more\n")
+	drive(m, m.fetchStatus())
+	if m.selected().Path != "b.txt" || m.scroll != 30 || !m.inDiff {
+		t.Errorf("selected %v scroll %d inDiff %v", m.selected(), m.scroll, m.inDiff)
+	}
+	press(m, "G")
+	if !strings.Contains(checkScreen(t, m), "more") {
+		t.Error("refreshed diff not shown")
+	}
+}
+
+func TestUIFocusedDiffIsMaximised(t *testing.T) {
+	f := newFixture(t, true)
+	var s strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&s, "line %d %s\n", i, strings.Repeat("word ", 15)) // wraps only in the narrow panel
+	}
+	f.write("b.txt", s.String())
+	f.git("add", "b.txt")
+	m := newUI(f)
+	if !strings.Contains(checkScreen(t, m), "Staged (1)") {
+		t.Fatal("lists missing")
+	}
+	press(m, "l")
+	if strings.Contains(checkScreen(t, m), "Staged (1)") {
+		t.Error("lists still visible next to a focused diff")
+	}
+	for range 40 {
+		press(m, "j")
+	}
+	line := m.rowLine[m.scroll]
+	press(m, "h")
+	if !strings.Contains(checkScreen(t, m), "Staged (1)") {
+		t.Error("lists did not come back")
+	}
+	if got := m.rowLine[m.scroll]; got != line {
+		t.Errorf("top line moved from %d to %d", line, got)
+	}
+	press(m, "l", "enter") // unstaging from the diff keeps the layout valid
+	checkScreen(t, m)
+}

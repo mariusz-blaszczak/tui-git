@@ -1,0 +1,377 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// Section tells which list an entry belongs to.
+type Section int
+
+const (
+	Unstaged Section = iota
+	Staged
+)
+
+// Entry is one row in the unstaged or staged list.
+type Entry struct {
+	Section   Section
+	Path      string
+	Orig      string // previous path of a rename/copy, otherwise empty
+	Code      byte   // M, A, D, R, C, T, '?' (untracked) or 'U' (conflict)
+	Submodule bool
+}
+
+func (e Entry) Untracked() bool { return e.Code == '?' }
+func (e Entry) Conflict() bool  { return e.Code == 'U' }
+
+// NestedRepo reports an untracked directory that is a git repository itself.
+func (e Entry) NestedRepo() bool { return e.Untracked() && strings.HasSuffix(e.Path, "/") }
+
+func (e Entry) paths() []string {
+	if e.Orig != "" {
+		return []string{e.Path, e.Orig}
+	}
+	return []string{e.Path}
+}
+
+type Status struct {
+	Branch   string
+	Unstaged []Entry
+	Staged   []Entry
+}
+
+// Repo runs git commands in the root of a working tree.
+type Repo struct{ Root string }
+
+func OpenRepo(dir string) (*Repo, error) {
+	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, errors.New(msg)
+		}
+		return nil, err
+	}
+	root := strings.TrimSuffix(string(out), "\n")
+	if root == "" {
+		return nil, errors.New("not inside a git working tree")
+	}
+	return &Repo{Root: root}, nil
+}
+
+func (r *Repo) command(ctx context.Context, args ...string) *exec.Cmd {
+	// Literal pathspecs: file names such as "*.go" or ":x" must never act as patterns.
+	base := []string{"--literal-pathspecs", "-c", "core.quotepath=false"}
+	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+	cmd.Dir = r.Root
+	return cmd
+}
+
+func (r *Repo) run(stdin io.Reader, args ...string) (string, error) {
+	cmd := r.command(context.Background(), args...)
+	cmd.Stdin = stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", fmt.Errorf("git %s: %s", args[0], msg)
+	}
+	return stdout.String(), nil
+}
+
+func (r *Repo) Status() (Status, error) {
+	// No optional locks: background polling must not disturb other git processes.
+	out, err := r.run(nil, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
+	if err != nil {
+		return Status{}, err
+	}
+	return parseStatus(out)
+}
+
+func parseStatus(out string) (Status, error) {
+	var st Status
+	recs := strings.Split(out, "\x00")
+	for i := 0; i < len(recs); i++ {
+		rec := recs[i]
+		if rec == "" {
+			continue
+		}
+		switch rec[0] {
+		case '#':
+			if b, ok := strings.CutPrefix(rec, "# branch.head "); ok {
+				st.Branch = b
+			}
+		case '?':
+			st.Unstaged = append(st.Unstaged, Entry{Section: Unstaged, Path: rec[2:], Code: '?'})
+		case 'u':
+			f := strings.SplitN(rec, " ", 11)
+			if len(f) != 11 {
+				return st, fmt.Errorf("unexpected git status record %q", rec)
+			}
+			st.Unstaged = append(st.Unstaged, Entry{Section: Unstaged, Path: f[10], Code: 'U'})
+		case '1', '2':
+			n := 9
+			if rec[0] == '2' {
+				n = 10
+			}
+			f := strings.SplitN(rec, " ", n)
+			if len(f) != n {
+				return st, fmt.Errorf("unexpected git status record %q", rec)
+			}
+			orig := ""
+			if rec[0] == '2' {
+				i++
+				if i >= len(recs) {
+					return st, fmt.Errorf("truncated git status output")
+				}
+				orig = recs[i]
+			}
+			add := func(list *[]Entry, s Section, code byte) {
+				if code == '.' {
+					return
+				}
+				e := Entry{Section: s, Path: f[n-1], Code: code, Submodule: f[2][0] == 'S'}
+				if code == 'R' || code == 'C' {
+					e.Orig = orig
+				}
+				*list = append(*list, e)
+			}
+			add(&st.Staged, Staged, f[1][0])
+			add(&st.Unstaged, Unstaged, f[1][1])
+		}
+	}
+	return st, nil
+}
+
+func stageBlocker(e Entry) error {
+	switch {
+	case e.Conflict():
+		return errors.New("this file has a merge conflict; resolve it outside tui-git")
+	case e.NestedRepo():
+		return errors.New("this is a separate git repository; staging it is not supported")
+	}
+	return nil
+}
+
+func (r *Repo) Stage(e Entry) error {
+	if err := stageBlocker(e); err != nil {
+		return err
+	}
+	_, err := r.run(nil, append([]string{"add", "-A", "--"}, e.paths()...)...)
+	return err
+}
+
+// StageAll stages everything except conflicts and nested repositories.
+func (r *Repo) StageAll() error {
+	st, err := r.Status()
+	if err != nil {
+		return err
+	}
+	var list strings.Builder
+	for _, e := range st.Unstaged {
+		if stageBlocker(e) != nil {
+			continue
+		}
+		for _, p := range e.paths() {
+			list.WriteString(p + "\x00")
+		}
+	}
+	if list.Len() == 0 {
+		return nil
+	}
+	_, err = r.run(strings.NewReader(list.String()), "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul")
+	return err
+}
+
+func (r *Repo) Unstage(e Entry) error {
+	_, err := r.run(nil, append([]string{"reset", "-q", "--"}, e.paths()...)...)
+	return err
+}
+
+// UnstageAll unstages every listed file. Paths are passed explicitly because a
+// plain `git reset` would also abort a merge in progress.
+func (r *Repo) UnstageAll() error {
+	st, err := r.Status()
+	if err != nil {
+		return err
+	}
+	var list strings.Builder
+	for _, e := range st.Staged {
+		for _, p := range e.paths() {
+			list.WriteString(p + "\x00")
+		}
+	}
+	if list.Len() == 0 {
+		return nil
+	}
+	_, err = r.run(strings.NewReader(list.String()), "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul")
+	return err
+}
+
+func discardBlocker(e Entry) error {
+	switch {
+	case e.Section == Staged:
+		return errors.New("unstage the file before discarding it")
+	case e.Conflict():
+		return errors.New("this file has a merge conflict; resolve it outside tui-git")
+	case e.NestedRepo(), e.Submodule:
+		return errors.New("discarding a nested repository or submodule is not supported")
+	case e.Orig != "":
+		return errors.New("discarding an unstaged rename is not supported")
+	}
+	return nil
+}
+
+// trashes reports whether discarding e moves the file to the Trash. 'A' in the
+// unstaged list is `git add -N`: the index holds no content to restore from.
+func (e Entry) trashes() bool { return e.Untracked() || e.Code == 'A' }
+
+// Discard drops unstaged changes. Files without a version in git go to the Trash.
+func (r *Repo) Discard(e Entry) error {
+	if err := discardBlocker(e); err != nil {
+		return err
+	}
+	// The file may have changed state while the confirmation was open.
+	st, err := r.Status()
+	if err != nil {
+		return err
+	}
+	same := false
+	for _, cur := range st.Unstaged {
+		same = same || cur == e
+	}
+	if !same {
+		return errors.New("the file changed state in the meantime; nothing was discarded")
+	}
+	if !e.trashes() {
+		_, err := r.run(nil, "restore", "--worktree", "--", e.Path)
+		return err
+	}
+	if err := moveToTrash(filepath.Join(r.Root, e.Path)); err != nil {
+		return err
+	}
+	if e.Code == 'A' {
+		return r.Unstage(e)
+	}
+	return nil
+}
+
+// moveToTrash is a variable so that tests do not fill the real Trash.
+var moveToTrash = func(path string) error {
+	out, err := exec.Command("/usr/bin/trash", path).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("moving to Trash failed: %s %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+func (r *Repo) Merging() bool {
+	_, err := r.run(nil, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+	return err == nil
+}
+
+// CommitCommand opens the user's git editor, so it needs the terminal.
+func (r *Repo) CommitCommand() *exec.Cmd {
+	cmd := exec.Command("git", "commit")
+	cmd.Dir = r.Root
+	return cmd
+}
+
+const (
+	previewLines = 5000
+	previewBytes = 1 << 20
+)
+
+// RawDiff returns the patch of one entry. Unless full is set it stops at the
+// preview limits and reports truncated.
+func (r *Repo) RawDiff(ctx context.Context, e Entry, full bool) (raw []byte, truncated bool, err error) {
+	if e.NestedRepo() {
+		return nil, false, nil
+	}
+	args := []string{"--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"}
+	switch {
+	case e.Untracked():
+		args = append(args, "--no-index", "--", "/dev/null", e.Path)
+	case e.Section == Staged:
+		args = append(append(args, "--cached", "-M", "--"), e.paths()...)
+	default:
+		args = append(append(args, "-M", "--"), e.paths()...)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := r.command(ctx, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+	var buf bytes.Buffer
+	rd := bufio.NewReaderSize(pipe, 64<<10)
+	for lines := 0; ; {
+		chunk, rerr := rd.ReadSlice('\n')
+		buf.Write(chunk)
+		if rerr == nil {
+			lines++
+		} else if rerr != bufio.ErrBufferFull {
+			break
+		}
+		if !full && (lines >= previewLines || buf.Len() >= previewBytes) {
+			if _, perr := rd.Peek(1); perr == nil {
+				truncated = true
+			}
+			break
+		}
+	}
+	if truncated {
+		cancel()
+		_ = cmd.Wait()
+		return buf.Bytes(), true, nil
+	}
+	err = cmd.Wait()
+	var exit *exec.ExitError
+	if e.Untracked() && errors.As(err, &exit) && exit.ExitCode() == 1 {
+		err = nil // --no-index exits with 1 when files differ
+	}
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			err = errors.New(msg)
+		}
+		return nil, false, err
+	}
+	return buf.Bytes(), false, nil
+}
+
+func checkTools() error {
+	for _, t := range []string{"git", "delta"} {
+		if _, err := exec.LookPath(t); err != nil {
+			hint := t
+			if t == "delta" {
+				hint = "git-delta"
+			}
+			return fmt.Errorf("%s not found; install it with: brew install %s", t, hint)
+		}
+	}
+	if _, err := os.Stat("/usr/bin/trash"); err != nil {
+		return errors.New("/usr/bin/trash not found (requires macOS 15 or newer)")
+	}
+	return nil
+}
