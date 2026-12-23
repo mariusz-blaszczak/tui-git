@@ -170,6 +170,27 @@ func TestUILog(t *testing.T) {
 	}
 }
 
+func TestUILogHideRefs(t *testing.T) {
+	m := newUI(newFixture(t, true))
+	press(m, "2")
+	if screen := checkScreen(t, m); !strings.Contains(screen, "(HEAD -> main) init") || !strings.Contains(screen, "b hide refs") {
+		t.Errorf("refs not shown:\n%s", screen)
+	}
+	press(m, "b")
+	screen := checkScreen(t, m)
+	if strings.Contains(screen, "HEAD -> main") || !strings.Contains(screen, "init") || !strings.Contains(screen, "b show refs") {
+		t.Errorf("refs not hidden:\n%s", screen)
+	}
+	press(m, "enter")
+	if screen = checkScreen(t, m); !strings.Contains(screen, "HEAD -> main") {
+		t.Errorf("opened commit lost its refs:\n%s", screen)
+	}
+	press(m, "h", "b")
+	if screen = checkScreen(t, m); !strings.Contains(screen, "(HEAD -> main) init") {
+		t.Errorf("refs not shown again:\n%s", screen)
+	}
+}
+
 func TestUILogEmptyRepository(t *testing.T) {
 	m := newUI(newFixture(t, false))
 	press(m, "2", "enter", "y")

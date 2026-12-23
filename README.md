@@ -24,6 +24,7 @@ In the Log tab (current branch, read only):
 | `Enter` or `l` | open the commit: its message, its files and their diffs (a merge is compared with its first parent) |
 | `l` / `h` or `Esc` | go one level deeper / back: commits → files → full-width diff |
 | `y` | copy the commit hash, or the file path in an opened commit |
+| `b` | hide or show branches and tags in the list of commits |
 | `f` | load the whole diff when it was truncated |
 
 Build and install, then test:

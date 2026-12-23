@@ -31,6 +31,7 @@ type logView struct {
 	err      error // of the first load; later errors open a dialog
 	cursor   int
 	top      int
+	hideRefs bool // the list of commits leaves out branches and tags
 
 	level      logLevel
 	detail     *CommitDetail // the opened commit, nil while it loads
@@ -197,6 +198,10 @@ func (m *model) logKey(key string) tea.Cmd {
 		case levelFiles:
 			return m.closeCommit()
 		}
+	case "b":
+		if l.level == levelCommits {
+			l.hideRefs = !l.hideRefs
+		}
 	case "y":
 		if l.level == levelCommits {
 			if c := m.logCommit(); c != nil {
@@ -274,7 +279,7 @@ func (m *model) commitsBox(h int) string {
 		l.top = scrollTop(l.cursor, l.top, len(l.commits), visible)
 		now := time.Now()
 		for i := l.top; i < len(l.commits) && i < l.top+visible; i++ {
-			rows = append(rows, commitRow(l.commits[i], w-2, i == l.cursor, now))
+			rows = append(rows, commitRow(l.commits[i], w-2, i == l.cursor, !l.hideRefs, now))
 		}
 	}
 	more := ""
@@ -284,8 +289,8 @@ func (m *model) commitsBox(h int) string {
 	return box(fmt.Sprintf("Log (%d%s)", len(l.commits), more), rows, w, h, true)
 }
 
-// commitRow is: short hash, age, author, branches and tags, subject.
-func commitRow(c Commit, w int, selected bool, now time.Time) string {
+// commitRow is: short hash, age, author, branches and tags if refs, subject.
+func commitRow(c Commit, w int, selected, refs bool, now time.Time) string {
 	st := func(col lipgloss.Color) lipgloss.Style {
 		s := lipgloss.NewStyle().Foreground(col)
 		if selected {
@@ -300,7 +305,7 @@ func commitRow(c Commit, w int, selected bool, now time.Time) string {
 	row := st(colAccent).Render(" "+hash+" ") +
 		st(colMuted).Render(fmt.Sprintf("%4s ", relTime(c.Date, now))) +
 		st(colGreen).Render(fit(cleanName(c.Author), 12)+" ")
-	if c.Refs != "" {
+	if refs && c.Refs != "" {
 		row += st(colYellow).Bold(true).Render("(" + cleanName(c.Refs) + ") ")
 	}
 	row += st(colText).Render(cleanName(c.Subject))
@@ -358,6 +363,11 @@ func (m *model) logHelp() string {
 		parts = []string{"jk move", "⏎ open"}
 		if m.logCommit() != nil {
 			parts = append(parts, "y copy hash")
+		}
+		if l.hideRefs {
+			parts = append(parts, "b show refs")
+		} else {
+			parts = append(parts, "b hide refs")
 		}
 	case levelFiles:
 		parts = []string{"jk move", "l diff", "h back"}
