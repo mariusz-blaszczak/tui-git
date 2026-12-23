@@ -21,13 +21,16 @@ const (
 	Staged
 )
 
-// Entry is one row in the unstaged or staged list.
+// Entry is one file in the unstaged or staged list, or in a commit.
 type Entry struct {
 	Section   Section
 	Path      string
 	Orig      string // previous path of a rename/copy, otherwise empty
 	Code      byte   // M, A, D, R, C, T, '?' (untracked) or 'U' (conflict)
 	Submodule bool
+	// A file of a commit is shown as the diff Base..Commit; both are empty for
+	// a file of the working tree.
+	Base, Commit string
 }
 
 func (e Entry) Untracked() bool { return e.Code == '?' }
@@ -316,6 +319,8 @@ func (r *Repo) RawDiff(ctx context.Context, e Entry, full bool) (raw []byte, tru
 	}
 	args := []string{"--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"}
 	switch {
+	case e.Commit != "":
+		args = append(append(args, "-M", e.Base, e.Commit, "--"), e.paths()...)
 	case e.Untracked():
 		args = append(args, "--no-index", "--", "/dev/null", e.Path)
 	case e.Section == Staged:

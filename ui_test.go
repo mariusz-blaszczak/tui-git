@@ -193,8 +193,8 @@ func TestUIRefreshKeepsPosition(t *testing.T) {
 	f.write("a.go", "changed\n") // appears above the selected file
 	f.write("b.txt", s.String()+"more\n")
 	drive(m, m.fetchStatus())
-	if m.selected().Path != "b.txt" || m.scroll != 30 || !m.inDiff {
-		t.Errorf("selected %v scroll %d inDiff %v", m.selected(), m.scroll, m.inDiff)
+	if m.selected().Path != "b.txt" || m.pane().scroll != 30 || !m.inDiff {
+		t.Errorf("selected %v scroll %d inDiff %v", m.selected(), m.pane().scroll, m.inDiff)
 	}
 	press(m, "G")
 	if !strings.Contains(checkScreen(t, m), "more") {
@@ -221,12 +221,12 @@ func TestUIFocusedDiffIsMaximised(t *testing.T) {
 	for range 40 {
 		press(m, "j")
 	}
-	line := m.rowLine[m.scroll]
+	line := m.pane().rowLine[m.pane().scroll]
 	press(m, "h")
 	if !strings.Contains(checkScreen(t, m), "Staged (1)") {
 		t.Error("lists did not come back")
 	}
-	if got := m.rowLine[m.scroll]; got != line {
+	if got := m.pane().rowLine[m.pane().scroll]; got != line {
 		t.Errorf("top line moved from %d to %d", line, got)
 	}
 	press(m, "l", "enter") // unstaging from the diff keeps the layout valid
@@ -296,7 +296,7 @@ func TestUISwitchList(t *testing.T) {
 	drive(m, m.fetchStatus())
 	for _, want := range []string{"b.txt", "a.go"} {
 		press(m, "w")
-		if e := m.selected(); e == nil || e.Path != want || m.key.entry.Path != want {
+		if e := m.selected(); e == nil || e.Path != want || m.pane().key.entry.Path != want {
 			t.Errorf("selected %v, want %s", e, want)
 		}
 		checkScreen(t, m)

@@ -42,6 +42,7 @@ type (
 	}
 	tickMsg struct{ seq int }
 	diffMsg struct {
+		tab       tab
 		seq       int
 		unchanged bool
 		hash      [32]byte
@@ -57,9 +58,37 @@ type diffKey struct {
 	full  bool
 }
 
+// tab is a view of the window: the working tree status or the log.
+type tab int
+
+const (
+	tabStatus tab = iota
+	tabLog
+)
+
+// diffPane is the diff panel of one tab.
+type diffPane struct {
+	key       *diffKey // what the panel shows or is loading
+	seq       int
+	loading   bool
+	cancel    context.CancelFunc
+	hasDiff   bool
+	hash      [32]byte
+	lines     []string
+	rows      []string // lines wrapped to rowsWidth
+	rowLine   []int    // index in lines of each row
+	rowsWidth int
+	truncated bool
+	err       error
+	scroll    int
+}
+
 type model struct {
 	repo          *Repo
 	width, height int
+	tab           tab
+	panes         [2]diffPane
+	log           logView
 
 	status    Status
 	loaded    bool
@@ -74,20 +103,6 @@ type model struct {
 	errorText string
 	notice    string // shown in the footer until the next key press
 	busy      bool
-
-	key       *diffKey // what the diff panel shows or is loading
-	diffSeq   int
-	loading   bool
-	cancel    context.CancelFunc
-	hasDiff   bool
-	diffHash  [32]byte
-	lines     []string
-	rows      []string // lines wrapped to rowsWidth
-	rowLine   []int    // index in lines of each row
-	rowsWidth int
-	truncated bool
-	diffErr   error
-	scroll    int
 }
 
 func newModel(r *Repo) *model { return &model{repo: r} }
@@ -144,90 +159,92 @@ func (m *model) applyStatus(st Status) {
 	}
 }
 
-// syncDiff loads the diff of the selection. A reload of the same diff keeps
-// the scroll position and never interrupts a load in progress.
-func (m *model) syncDiff(full bool) tea.Cmd {
-	e := m.selected()
+func (m *model) pane() *diffPane { return &m.panes[m.tab] }
+
+func (m *model) syncStatus(full bool) tea.Cmd { return m.loadDiff(tabStatus, m.selected(), full) }
+
+// loadDiff loads the diff of e into the panel of tab t. A reload of the same
+// diff keeps the scroll position and never interrupts a load in progress.
+func (m *model) loadDiff(t tab, e *Entry, full bool) tea.Cmd {
+	p := &m.panes[t]
 	if e == nil {
-		m.resetDiff()
+		p.reset()
 		return nil
 	}
-	if m.key != nil && m.key.entry == *e {
+	if p.key != nil && p.key.entry == *e {
 		if !full {
-			full = m.key.full
+			full = p.key.full
 		}
-		if m.key.full == full && m.loading {
+		if p.key.full == full && p.loading {
 			return nil
 		}
-		m.key.full = full
+		p.key.full = full
 	} else {
-		sameFile := m.key != nil && m.key.entry.Path == e.Path && m.key.entry.Section == e.Section
-		scroll := m.scroll
-		m.resetDiff()
+		old := p.key
+		sameFile := old != nil && old.entry.Path == e.Path && old.entry.Section == e.Section && old.entry.Commit == e.Commit
+		scroll := p.scroll
+		p.reset()
 		if sameFile {
-			m.scroll = scroll
+			p.scroll = scroll
 		}
-		m.key = &diffKey{*e, full}
+		p.key = &diffKey{*e, full}
 	}
-	if m.cancel != nil {
-		m.cancel()
+	if p.cancel != nil {
+		p.cancel()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
-	m.diffSeq++
-	m.loading = true
-	seq, repo, key, has, old := m.diffSeq, m.repo, *m.key, m.hasDiff, m.diffHash
+	p.cancel = cancel
+	p.seq++
+	p.loading = true
+	seq, repo, key, has, old := p.seq, m.repo, *p.key, p.hasDiff, p.hash
 	return func() tea.Msg {
 		raw, truncated, err := repo.RawDiff(ctx, key.entry, key.full)
 		if err != nil {
-			return diffMsg{seq: seq, err: err}
+			return diffMsg{tab: t, seq: seq, err: err}
 		}
 		hash := sha256.Sum256(append(raw, fmt.Sprint(truncated)...))
 		if has && hash == old {
-			return diffMsg{seq: seq, unchanged: true}
+			return diffMsg{tab: t, seq: seq, unchanged: true}
 		}
 		lines, err := renderDiff(ctx, key.entry, raw)
-		return diffMsg{seq: seq, hash: hash, lines: lines, truncated: truncated, err: err}
+		return diffMsg{tab: t, seq: seq, hash: hash, lines: lines, truncated: truncated, err: err}
 	}
 }
 
-func (m *model) resetDiff() {
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
+func (p *diffPane) reset() {
+	if p.cancel != nil {
+		p.cancel()
 	}
-	m.diffSeq++
-	m.key, m.loading, m.hasDiff = nil, false, false
-	m.lines, m.rows, m.rowLine, m.truncated, m.diffErr, m.scroll = nil, nil, nil, false, nil, 0
+	*p = diffPane{seq: p.seq + 1}
 }
 
-func (m *model) layoutDiff() {
-	m.rowsWidth = m.diffWidth()
-	m.rows, m.rowLine = nil, nil
-	for i, line := range m.lines {
-		for _, row := range layoutLines([]string{line}, m.rowsWidth) {
-			m.rows, m.rowLine = append(m.rows, row), append(m.rowLine, i)
+func (p *diffPane) layout(width int) {
+	p.rowsWidth = width
+	p.rows, p.rowLine = nil, nil
+	for i, line := range p.lines {
+		for _, row := range layoutLines([]string{line}, width) {
+			p.rows, p.rowLine = append(p.rows, row), append(p.rowLine, i)
 		}
 	}
 }
 
-// fitDiff wraps the diff again after its panel changed width, keeping the same
+// fit wraps the diff again after its panel changed width, keeping the same
 // line at the top.
-func (m *model) fitDiff() {
-	if !m.hasDiff || m.rowsWidth == m.diffWidth() {
+func (p *diffPane) fit(width, visible int) {
+	if !p.hasDiff || p.rowsWidth == width {
 		return
 	}
 	line := 0
-	if m.scroll < len(m.rowLine) {
-		line = m.rowLine[m.scroll]
+	if p.scroll < len(p.rowLine) {
+		line = p.rowLine[p.scroll]
 	}
-	m.layoutDiff()
-	m.scroll, _ = slices.BinarySearch(m.rowLine, line)
-	m.clampScroll()
+	p.layout(width)
+	p.scroll, _ = slices.BinarySearch(p.rowLine, line)
+	p.clamp(visible)
 }
 
-func (m *model) clampScroll() {
-	m.scroll = max(0, min(m.scroll, len(m.rows)-m.bodyHeight()))
+func (p *diffPane) clamp(visible int) {
+	p.scroll = max(0, min(p.scroll, len(p.rows)-visible))
 }
 
 func (m *model) op(f func() error) tea.Cmd {
@@ -236,12 +253,13 @@ func (m *model) op(f func() error) tea.Cmd {
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	defer m.fitDiff() // resizing and focusing the diff both change its width
+	// Resizing, focusing the diff and switching tabs change the diff's width.
+	defer func() { m.pane().fit(m.diffWidth(m.tab), m.bodyHeight()) }()
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		if m.hasDiff {
-			m.clampScroll()
+		for i := range m.panes {
+			m.panes[i].clamp(m.bodyHeight())
 		}
 	case statusMsg:
 		if msg.seq != m.statusSeq {
@@ -254,27 +272,32 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tick
 		}
 		m.applyStatus(msg.st)
-		return m, tea.Batch(tick, m.syncDiff(false))
+		return m, tea.Batch(tick, m.syncStatus(false))
 	case tickMsg:
 		if msg.seq == m.statusSeq {
 			return m, m.fetchStatus()
 		}
 	case diffMsg:
-		if msg.seq != m.diffSeq {
+		p := &m.panes[msg.tab]
+		if msg.seq != p.seq {
 			return m, nil
 		}
-		m.loading = false
+		p.loading = false
 		if msg.unchanged {
-			m.diffErr = nil
+			p.err = nil
 			return m, nil
 		}
-		m.diffErr = msg.err
-		m.hasDiff = msg.err == nil
+		p.err = msg.err
+		p.hasDiff = msg.err == nil
 		if msg.err == nil {
-			m.diffHash, m.lines, m.truncated = msg.hash, msg.lines, msg.truncated
-			m.layoutDiff()
-			m.clampScroll()
+			p.hash, p.lines, p.truncated = msg.hash, msg.lines, msg.truncated
+			p.layout(m.diffWidth(msg.tab))
+			p.clamp(m.bodyHeight())
 		}
+	case logMsg:
+		return m, m.applyLog(msg)
+	case detailMsg:
+		return m, m.applyDetail(msg)
 	case opMsg:
 		m.busy = false
 		if msg.err != nil {
@@ -308,10 +331,22 @@ func (m *model) handleKey(key string) tea.Cmd {
 		return nil
 	}
 
-	page := max(1, m.bodyHeight()/2)
 	switch key {
 	case "q":
 		return tea.Quit
+	case "1":
+		m.tab = tabStatus
+		return nil
+	case "2":
+		m.tab = tabLog
+		return m.fetchLog()
+	}
+	if m.tab == tabLog {
+		return m.logKey(key)
+	}
+
+	page := max(1, m.bodyHeight()/2)
+	switch key {
 	case "j", "down":
 		return m.move(1)
 	case "k", "up":
@@ -331,19 +366,15 @@ func (m *model) handleKey(key string) tea.Cmd {
 	case "w", "tab":
 		if len(m.list(1-m.section)) > 0 {
 			m.section, m.inDiff = 1-m.section, false
-			return m.syncDiff(false)
+			return m.syncStatus(false)
 		}
 	case "y":
 		if e := m.selected(); e != nil {
-			if err := copyToClipboard(e.Path); err != nil {
-				m.errorText = err.Error()
-			} else {
-				m.notice = "Copied " + cleanName(e.Path)
-			}
+			m.copy(e.Path)
 		}
 	case "f":
-		if m.truncated {
-			return m.syncDiff(true)
+		if m.pane().truncated {
+			return m.syncStatus(true)
 		}
 	}
 	if m.busy {
@@ -395,6 +426,14 @@ func (m *model) handleKey(key string) tea.Cmd {
 	return nil
 }
 
+func (m *model) copy(text string) {
+	if err := copyToClipboard(text); err != nil {
+		m.errorText = err.Error()
+	} else {
+		m.notice = "Copied " + cleanName(text)
+	}
+}
+
 // cleanOutput keeps the readable tail of a command's output.
 func cleanOutput(s string) string {
 	s = string(sanitize([]byte(ansi.Strip(s))))
@@ -409,8 +448,7 @@ func cleanOutput(s string) string {
 // were one.
 func (m *model) move(d int) tea.Cmd {
 	if m.inDiff {
-		m.scroll += d
-		m.clampScroll()
+		m.scrollDiff(d)
 		return nil
 	}
 	nu, total := len(m.status.Unstaged), len(m.status.Unstaged)+len(m.status.Staged)
@@ -427,17 +465,31 @@ func (m *model) move(d int) tea.Cmd {
 	} else {
 		m.section, m.cursor[Staged] = Staged, pos-nu
 	}
-	return m.syncDiff(false)
+	return m.syncStatus(false)
+}
+
+func (m *model) scrollDiff(d int) {
+	p := m.pane()
+	p.scroll += d
+	p.clamp(m.bodyHeight())
 }
 
 // --- layout ---
 
-func (m *model) bodyHeight() int { return max(1, m.height-4) } // two bars, two borders
-func (m *model) diffWidth() int  { return max(1, m.width-m.leftWidth()-2) }
+func (m *model) bodyHeight() int     { return max(1, m.height-4) } // two bars, two borders
+func (m *model) diffWidth(t tab) int { return max(1, m.width-m.leftWidth(t)-2) }
 
-// leftWidth is the width of the lists; a focused diff takes the whole window.
-func (m *model) leftWidth() int {
-	if m.inDiff {
+func (m *model) diffFocused(t tab) bool {
+	if t == tabLog {
+		return m.log.level == levelDiff
+	}
+	return m.inDiff
+}
+
+// leftWidth is the width of the lists of tab t; a focused diff takes the
+// whole window.
+func (m *model) leftWidth(t tab) int {
+	if m.diffFocused(t) {
 		return 0
 	}
 	return max(20, min(m.width*3/10, 56))
@@ -450,7 +502,6 @@ func (m *model) View() string {
 	if m.width < 50 || m.height < 10 {
 		return "Window too small"
 	}
-	header := " " + cleanName(m.status.Branch) + "  " + cleanName(m.repo.Root)
 	footer := m.help()
 	if m.notice != "" {
 		footer = " " + m.notice
@@ -470,17 +521,38 @@ func (m *model) View() string {
 			text = "Move this file to the Trash?\n" + cleanName(m.confirm.Path)
 		}
 		body = m.dialog(boxH, colYellow, "Discard", text, "⏎/y: discard   esc/n: cancel")
+	case m.tab == tabLog:
+		body = m.logBody(boxH)
 	case m.inDiff:
-		body = m.diffBox(boxH)
+		body = m.statusDiffBox(boxH)
 	default:
 		top := boxH / 2
 		left := m.listBox(Unstaged, top) + "\n" + m.listBox(Staged, boxH-top)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.diffBox(boxH))
+		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.statusDiffBox(boxH))
 	}
-	return bar(header, m.width) + "\n" + body + "\n" + bar(footer, m.width)
+	return m.header() + "\n" + body + "\n" + bar(footer, m.width)
+}
+
+// header shows the tabs, then the branch and the repository.
+func (m *model) header() string {
+	active := barStyle.Foreground(colAccent).Bold(true)
+	s := barStyle.Render(" ")
+	for i, name := range []string{"[1] Status", "[2] Log"} {
+		st := barStyle
+		if tab(i) == m.tab {
+			st = active
+		}
+		s += st.Render(name) + barStyle.Render("  ")
+	}
+	s += barStyle.Render(" " + cleanName(m.status.Branch) + "  " + cleanName(m.repo.Root))
+	s = ansi.Truncate(s, m.width, "…")
+	return s + barStyle.Render(strings.Repeat(" ", max(0, m.width-ansi.StringWidth(s))))
 }
 
 func (m *model) help() string {
+	if m.tab == tabLog {
+		return m.logHelp()
+	}
 	parts := []string{"hjkl move", "w switch list"}
 	if m.inDiff {
 		parts = []string{"jk scroll", "h back"}
@@ -500,10 +572,10 @@ func (m *model) help() string {
 	if m.selected() != nil {
 		parts = append(parts, "y copy path")
 	}
-	if m.truncated {
+	if m.pane().truncated {
 		parts = append(parts, "f full diff")
 	}
-	return " " + strings.Join(append(parts, "q quit"), " · ")
+	return " " + strings.Join(append(parts, "2 log", "q quit"), " · ")
 }
 
 func bar(s string, w int) string { return barStyle.Render(fit(s, w)) }
@@ -539,15 +611,21 @@ func box(title string, rows []string, w, h int, focused bool) string {
 	return b.String()
 }
 
-func (m *model) listBox(s Section, h int) string {
-	l, w, visible := m.list(s), m.leftWidth(), h-2
-	cur := m.cursor[s]
-	top := max(0, min(m.listTop[s], len(l)-visible))
+// scrollTop keeps the row cur of n in view.
+func scrollTop(cur, top, n, visible int) int {
+	top = max(0, min(top, n-visible))
 	if cur < top {
 		top = cur
 	} else if cur >= top+visible {
 		top = cur - visible + 1
 	}
+	return top
+}
+
+func (m *model) listBox(s Section, h int) string {
+	l, w, visible := m.list(s), m.leftWidth(tabStatus), h-2
+	cur := m.cursor[s]
+	top := scrollTop(cur, m.listTop[s], len(l), visible)
 	m.listTop[s] = top
 	var rows []string
 	for i := top; i < len(l) && i < top+visible; i++ {
@@ -582,39 +660,49 @@ func listRow(e Entry, w int, selected bool) string {
 	return code.Render(" "+string(e.Code)+" ") + text.Render(fit(name, w-3))
 }
 
-func (m *model) diffBox(h int) string {
-	w, visible := m.width-m.leftWidth(), h-2
+// diffBox draws the diff panel of the current tab. empty explains a panel
+// with nothing to show; while it is empty the panel is still loading.
+func (m *model) diffBox(h int, empty string) string {
+	p, w, visible := m.pane(), m.width-m.leftWidth(m.tab), h-2
 	title := "Diff"
-	if m.key != nil {
-		title = cleanName(m.key.entry.Path)
-		if o := m.key.entry.Orig; o != "" {
+	if p.key != nil {
+		title = cleanName(p.key.entry.Path)
+		if o := p.key.entry.Orig; o != "" {
 			title = cleanName(o) + " → " + title
 		}
-		if m.key.entry.Conflict() {
+		if p.key.entry.Conflict() {
 			title += " — CONFLICT"
 		}
-		if m.truncated {
+		if p.truncated {
 			title += " — truncated, press f for all"
 		}
-		if n := len(m.rows); n > visible {
-			title += fmt.Sprintf(" — %d%%", min(100, (m.scroll+visible)*100/n))
+		if n := len(p.rows); n > visible {
+			title += fmt.Sprintf(" — %d%%", min(100, (p.scroll+visible)*100/n))
 		}
 	}
 	var rows []string
 	switch {
-	case m.diffErr != nil:
-		for _, l := range strings.Split(cleanOutput(m.diffErr.Error()), "\n") {
+	case p.err != nil:
+		for _, l := range strings.Split(cleanOutput(p.err.Error()), "\n") {
 			rows = append(rows, fit(" "+l, w-2))
 		}
-	case m.key == nil && m.loaded:
-		rows = []string{mutedStyle.Render(fit(" Nothing to commit, working tree clean", w-2))}
-	case !m.hasDiff:
+	case p.key == nil && empty != "":
+		rows = []string{mutedStyle.Render(fit(" "+empty, w-2))}
+	case !p.hasDiff:
 		rows = []string{mutedStyle.Render(fit(" Loading…", w-2))}
 	default:
-		from := min(m.scroll, len(m.rows))
-		rows = m.rows[from:min(len(m.rows), from+visible)]
+		from := min(p.scroll, len(p.rows))
+		rows = p.rows[from:min(len(p.rows), from+visible)]
 	}
-	return box(title, rows, w, h, m.inDiff)
+	return box(title, rows, w, h, m.diffFocused(m.tab))
+}
+
+func (m *model) statusDiffBox(h int) string {
+	empty := ""
+	if m.loaded {
+		empty = "Nothing to commit, working tree clean"
+	}
+	return m.diffBox(h, empty)
 }
 
 func (m *model) dialog(h int, col lipgloss.Color, title, text, hint string) string {
