@@ -166,7 +166,7 @@ func TestUIStageDiscardFlow(t *testing.T) {
 	f.expect("M a.go, M b.txt, ? new.txt |")
 	press(m, "D", "y")
 	f.expect("M b.txt, ? new.txt |")
-	press(m, "G", "D", "y", "a")
+	press(m, "G", "D", "enter", "a") // Enter confirms like y
 	f.expect("| M b.txt")
 	press(m, "a") // the selection is in the staged list now
 	f.expect("M b.txt |")

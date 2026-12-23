@@ -299,7 +299,7 @@ func (m *model) handleKey(key string) tea.Cmd {
 	if m.confirm != nil {
 		e := *m.confirm
 		switch key {
-		case "y":
+		case "y", "enter":
 			m.confirm = nil
 			return m.op(func() error { return m.repo.Discard(e) })
 		case "n", "esc", "q":
@@ -469,7 +469,7 @@ func (m *model) View() string {
 		if m.confirm.trashes() {
 			text = "Move this file to the Trash?\n" + cleanName(m.confirm.Path)
 		}
-		body = m.dialog(boxH, colYellow, "Discard", text, "y: discard   n: cancel")
+		body = m.dialog(boxH, colYellow, "Discard", text, "⏎/y: discard   esc/n: cancel")
 	case m.inDiff:
 		body = m.diffBox(boxH)
 	default:
