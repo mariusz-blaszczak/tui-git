@@ -102,6 +102,7 @@ type model struct {
 	confirm   *Entry
 	errorText string
 	notice    string // shown in the footer until the next key press
+	allKeys   bool   // the footer lists every key, on as many rows as needed
 	busy      bool
 }
 
@@ -334,6 +335,9 @@ func (m *model) handleKey(key string) tea.Cmd {
 	switch key {
 	case "q":
 		return tea.Quit
+	case ".":
+		m.allKeys = !m.allKeys
+		return nil
 	case "1":
 		m.tab = tabStatus
 		return nil
@@ -486,7 +490,10 @@ func (m *model) scrollDiff(d int) {
 
 // --- layout ---
 
-func (m *model) bodyHeight() int     { return max(1, m.height-4) } // two bars, two borders
+// boxHeight is the height of the panels: the window minus the header and
+// the footer.
+func (m *model) boxHeight() int      { return max(3, m.height-1-len(m.footer())) }
+func (m *model) bodyHeight() int     { return m.boxHeight() - 2 } // minus the borders
 func (m *model) diffWidth(t tab) int { return max(1, m.width-m.leftWidth(t)-2) }
 
 func (m *model) diffFocused(t tab) bool {
@@ -512,15 +519,8 @@ func (m *model) View() string {
 	if m.width < 50 || m.height < 10 {
 		return "Window too small"
 	}
-	footer := m.help()
-	if m.notice != "" {
-		footer = " " + m.notice
-	}
-	if m.statusErr != nil {
-		footer = " " + cleanOutput(m.statusErr.Error())
-		footer = strings.ReplaceAll(footer, "\n", " ")
-	}
-	boxH := m.height - 2
+	footer := m.footer()
+	boxH := m.boxHeight()
 	var body string
 	switch {
 	case m.errorText != "":
@@ -540,7 +540,43 @@ func (m *model) View() string {
 		left := m.listBox(Unstaged, top) + "\n" + m.listBox(Staged, boxH-top)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.statusDiffBox(boxH))
 	}
-	return m.header() + "\n" + body + "\n" + bar(footer, m.width)
+	for i, row := range footer {
+		footer[i] = bar(row, m.width)
+	}
+	return m.header() + "\n" + body + "\n" + strings.Join(footer, "\n")
+}
+
+// footer returns the rows of the bottom bar. Keys that do not fit are hidden
+// behind ". more", like in gitui; with allKeys they wrap onto more rows.
+func (m *model) footer() []string {
+	if m.statusErr != nil {
+		return []string{" " + strings.ReplaceAll(cleanOutput(m.statusErr.Error()), "\n", " ")}
+	}
+	if m.notice != "" {
+		return []string{" " + m.notice}
+	}
+	join := func(parts []string) string { return " " + strings.Join(parts, " · ") }
+	fits := func(parts []string) bool { return ansi.StringWidth(join(parts)) <= m.width }
+	parts := m.help()
+	if fits(parts) {
+		return []string{join(parts)}
+	}
+	if !m.allKeys {
+		n := len(parts)
+		for n > 0 && !fits(append(slices.Clone(parts[:n]), ". more")) {
+			n--
+		}
+		return []string{join(append(slices.Clone(parts[:n]), ". more"))}
+	}
+	var rows []string
+	var row []string
+	for _, p := range append(parts, ". less") {
+		if len(row) > 0 && !fits(append(slices.Clone(row), p)) {
+			rows, row = append(rows, join(row)), nil
+		}
+		row = append(row, p)
+	}
+	return append(rows, join(row))
 }
 
 // header shows the tabs, then the branch and the repository.
@@ -559,7 +595,8 @@ func (m *model) header() string {
 	return s + barStyle.Render(strings.Repeat(" ", max(0, m.width-ansi.StringWidth(s))))
 }
 
-func (m *model) help() string {
+// help lists the keys of the current view, the most useful first.
+func (m *model) help() []string {
 	if m.tab == tabLog {
 		return m.logHelp()
 	}
@@ -588,7 +625,7 @@ func (m *model) help() string {
 	if m.pane().truncated {
 		parts = append(parts, "f full diff")
 	}
-	return " " + strings.Join(append(parts, "2 log", "q quit"), " · ")
+	return append(parts, "2 log", "q quit")
 }
 
 func bar(s string, w int) string { return barStyle.Render(fit(s, w)) }

@@ -355,7 +355,7 @@ func (m *model) filesBox(h int) string {
 	return box(title, rows, w, h, l.level == levelFiles)
 }
 
-func (m *model) logHelp() string {
+func (m *model) logHelp() []string {
 	l := &m.log
 	var parts []string
 	switch l.level {
@@ -382,5 +382,5 @@ func (m *model) logHelp() string {
 			parts = append(parts, "f full diff")
 		}
 	}
-	return " " + strings.Join(append(parts, "1 status", "q quit"), " · ")
+	return append(parts, "1 status", "q quit")
 }

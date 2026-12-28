@@ -322,3 +322,26 @@ func TestUIIgnore(t *testing.T) {
 		t.Error("ignoring a tracked file must explain itself")
 	}
 }
+
+func TestUIFooterHidesKeysThatDoNotFit(t *testing.T) {
+	f := newFixture(t, true)
+	f.write("new.txt", "n\n")
+	m := newUI(f)
+	m.Update(tea.WindowSizeMsg{Width: 60, Height: 24})
+	s := checkScreen(t, m)
+	if !strings.Contains(s, ". more") || strings.Contains(s, "q quit") {
+		t.Errorf("footer should hide keys behind . more:\n%s", s)
+	}
+	press(m, ".")
+	s = checkScreen(t, m)
+	for _, want := range []string{"q quit", "i ignore", ". less"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("expanded footer misses %q:\n%s", want, s)
+		}
+	}
+	press(m, ".")
+	m.Update(tea.WindowSizeMsg{Width: 200, Height: 24})
+	if s := checkScreen(t, m); strings.Contains(s, ". more") || !strings.Contains(s, "q quit") {
+		t.Errorf("a wide window shows every key:\n%s", s)
+	}
+}

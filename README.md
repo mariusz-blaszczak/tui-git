@@ -6,6 +6,7 @@ Go + Bubble Tea, diffs rendered by [delta](https://github.com/dandavison/delta).
 | Key | Action |
 |---|---|
 | `1` / `2` | Status tab / Log tab |
+| `.` | show all keys in the footer, or only those that fit |
 | `j` `k` `g` `G` `Ctrl+d` `Ctrl+u` | move in the lists, or scroll the diff |
 | `l` / `h` | focus the diff (full width) / go back to the lists |
 | `w` or `Tab` | switch between unstaged and staged |
