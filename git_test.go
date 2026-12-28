@@ -314,3 +314,33 @@ func TestRealTrash(t *testing.T) {
 		t.Fatal("trash followed the symlink")
 	}
 }
+
+func TestIgnore(t *testing.T) {
+	f := newFixture(t, true)
+	names := []string{"with space.txt", "trailing ", "zażółć.txt", "*.go", "[ab].txt", "#hash", "!bang", `back\slash`, "q?", "dir/sub/x.log"}
+	for _, n := range names {
+		f.write(n, "x\n")
+	}
+	f.write("keep.go", "x\n") // must survive the "*.go" pattern
+	f.write(".gitignore", "tmp/") // no trailing newline
+	st, err := f.Status()
+	f.ok(err)
+	for _, e := range st.Unstaged {
+		if e.Path != "keep.go" && e.Path != ".gitignore" {
+			f.ok(f.Ignore(e))
+		}
+	}
+	f.expect("? .gitignore, ? keep.go |")
+	if got := f.read(".gitignore"); !strings.HasPrefix(got, "tmp/\n/") {
+		t.Errorf(".gitignore = %q", got)
+	}
+	st = f.expect("? .gitignore, ? keep.go |")
+	if f.Ignore(st.Unstaged[0]) == nil {
+		t.Error("ignoring .gitignore must fail")
+	}
+	f.write("b.txt", "changed\n")
+	st = f.expect("M b.txt, ? .gitignore, ? keep.go |")
+	if f.Ignore(st.Unstaged[0]) == nil {
+		t.Error("ignoring a tracked file must fail")
+	}
+}

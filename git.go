@@ -274,6 +274,63 @@ func (r *Repo) Discard(e Entry) error {
 	return nil
 }
 
+func ignoreBlocker(e Entry) error {
+	switch {
+	case e.Section == Staged || !e.Untracked():
+		return errors.New("only untracked files can be ignored; git keeps tracking a file that is already in the index")
+	case e.Path == ".gitignore":
+		return errors.New("ignoring .gitignore itself is not supported")
+	case strings.ContainsAny(e.Path, "\n\r"):
+		return errors.New("a file name with a line break cannot be written to .gitignore")
+	}
+	return nil
+}
+
+// ignorePattern matches exactly path, relative to the repository root: the
+// leading slash anchors it, and characters with a meaning in .gitignore are
+// escaped.
+func ignorePattern(path string) string {
+	var b strings.Builder
+	b.WriteByte('/')
+	for _, c := range path {
+		if strings.ContainsRune(`\*?[]!#`, c) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(c)
+	}
+	s := b.String()
+	if t := strings.TrimRight(s, " "); t != s {
+		s = t + strings.Repeat(`\ `, len(s)-len(t)) // trailing spaces are dropped unless escaped
+	}
+	return s
+}
+
+// Ignore appends the path of an untracked file to the .gitignore in the
+// repository root.
+func (r *Repo) Ignore(e Entry) error {
+	if err := ignoreBlocker(e); err != nil {
+		return err
+	}
+	name := filepath.Join(r.Root, ".gitignore")
+	old, err := os.ReadFile(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	line := ignorePattern(e.Path) + "\n"
+	if len(old) > 0 && old[len(old)-1] != '\n' {
+		line = "\n" + line
+	}
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(line)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
 // moveToTrash is a variable so that tests do not fill the real Trash.
 var moveToTrash = func(path string) error {
 	out, err := exec.Command("/usr/bin/trash", path).CombinedOutput()

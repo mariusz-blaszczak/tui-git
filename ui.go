@@ -406,6 +406,16 @@ func (m *model) handleKey(key string) tea.Cmd {
 		}
 		entry := *e
 		m.confirm = &entry
+	case "i":
+		if e == nil {
+			return nil
+		}
+		if err := ignoreBlocker(*e); err != nil {
+			m.errorText = err.Error()
+			return nil
+		}
+		entry := *e
+		return m.op(func() error { return m.repo.Ignore(entry) })
 	case "c":
 		if len(m.status.Staged) == 0 && !m.repo.Merging() {
 			m.errorText = "nothing is staged"
@@ -562,6 +572,9 @@ func (m *model) help() string {
 			parts = append(parts, "⏎ unstage")
 		} else {
 			parts = append(parts, "⏎ stage", "D discard")
+		}
+		if ignoreBlocker(*e) == nil {
+			parts = append(parts, "i ignore")
 		}
 	}
 	all := "a stage all"

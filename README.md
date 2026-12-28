@@ -13,6 +13,7 @@ Go + Bubble Tea, diffs rendered by [delta](https://github.com/dandavison/delta).
 | `a` | stage all, or unstage all when in the staged list |
 | `c` | commit in your git editor |
 | `D` | discard unstaged changes, with confirmation (new files go to the Trash) |
+| `i` | ignore an untracked file: append its path to the root `.gitignore` |
 | `y` | copy the file path, relative to the repository root |
 | `f` | load the whole diff when it was truncated |
 | `q` | quit |

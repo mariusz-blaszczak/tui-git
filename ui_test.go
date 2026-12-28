@@ -302,3 +302,23 @@ func TestUISwitchList(t *testing.T) {
 		checkScreen(t, m)
 	}
 }
+
+func TestUIIgnore(t *testing.T) {
+	f := newFixture(t, true)
+	f.write("new.txt", "n\n")
+	m := newUI(f)
+	if !strings.Contains(checkScreen(t, m), "i ignore") {
+		t.Error("help misses i ignore")
+	}
+	press(m, "i")
+	f.expect("? .gitignore |")
+	if got := f.read(".gitignore"); got != "/new.txt\n" {
+		t.Errorf(".gitignore = %q", got)
+	}
+	f.write("a.go", "changed\n")
+	drive(m, m.fetchStatus())
+	press(m, "g", "i")
+	if !strings.Contains(checkScreen(t, m), "only untracked files") {
+		t.Error("ignoring a tracked file must explain itself")
+	}
+}
