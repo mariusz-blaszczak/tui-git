@@ -156,15 +156,9 @@ func treeRowView(r treeRow, w int, selected bool) string {
 		codeText, col = " "+string(e.Code)+" ", codeColor(e.Code)
 	}
 	// Deep trees give up indentation before the names.
-	indent := strings.Repeat("  ", r.depth)
+	indent := r.indent()
 	indent = indent[:max(0, min(len(indent), w-3-12))]
-	prefix := indent
-	if r.dir {
-		prefix += "▾ "
-		if r.collapsed {
-			prefix = indent + "▸ "
-		}
-	}
+	prefix := indent + r.arrow()
 	name := cleanName(r.name)
 	// Cut long names on the left: the end matters most.
 	if over := ansi.StringWidth(prefix+name) - (w - 3); over > 0 {
@@ -175,6 +169,27 @@ func treeRowView(r treeRow, w int, selected bool) string {
 		code, text = code.Background(colSel), text.Background(colSel)
 	}
 	return code.Render(codeText) + text.Render(fit(prefix+name, w-3))
+}
+
+func (r treeRow) indent() string { return strings.Repeat("  ", r.depth) }
+
+func (r treeRow) arrow() string {
+	switch {
+	case !r.dir:
+		return ""
+	case r.collapsed:
+		return "▸"
+	}
+	return "▾"
+}
+
+// width is how many cells the visible rows need to be shown whole.
+func (t *fileTree) width() int {
+	w := 0
+	for _, r := range t.rows {
+		w = max(w, 3+ansi.StringWidth(r.indent()+r.arrow()+cleanName(r.name)))
+	}
+	return w
 }
 
 func codeColor(c byte) lipgloss.Color {

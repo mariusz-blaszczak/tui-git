@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -105,13 +106,13 @@ func TestUIDirectory(t *testing.T) {
 	f.write("top.txt", "t\n")
 	m := newUI(f)
 	screen := checkScreen(t, m)
-	for _, want := range []string{"Unstaged (3)", "▾ dir", "?   x.txt", "dir/ — 2 files", "h collapse"} {
+	for _, want := range []string{"Unstaged (3)", "▾dir", "?   x.txt", "dir/ — 2 files", "h collapse"} {
 		if !strings.Contains(screen, want) {
 			t.Errorf("missing %q in\n%s", want, screen)
 		}
 	}
 	press(m, "h")
-	if screen = checkScreen(t, m); !strings.Contains(screen, "▸ dir") || strings.Contains(screen, "x.txt") || !strings.Contains(screen, "l expand") {
+	if screen = checkScreen(t, m); !strings.Contains(screen, "▸dir") || strings.Contains(screen, "x.txt") || !strings.Contains(screen, "l expand") {
 		t.Errorf("not collapsed:\n%s", screen)
 	}
 	press(m, "l", "y")
@@ -169,13 +170,13 @@ func TestUILogTree(t *testing.T) {
 	m := newUI(f)
 	press(m, "2", "enter")
 	screen := checkScreen(t, m)
-	for _, want := range []string{"Files (2)", "▾ dir", "dir/ — 2 files", "h collapse"} {
+	for _, want := range []string{"Files (2)", "▾dir", "dir/ — 2 files", "h collapse"} {
 		if !strings.Contains(screen, want) {
 			t.Errorf("missing %q in\n%s", want, screen)
 		}
 	}
 	press(m, "h")
-	if m.log.level != levelFiles || !strings.Contains(checkScreen(t, m), "▸ dir") {
+	if m.log.level != levelFiles || !strings.Contains(checkScreen(t, m), "▸dir") {
 		t.Fatal("h did not collapse the directory")
 	}
 	press(m, "h")
@@ -190,4 +191,29 @@ func TestUILogTree(t *testing.T) {
 	if m.log.level != levelCommits {
 		t.Error("esc goes back even on an expanded directory")
 	}
+}
+
+func TestUIListWidensToShowNames(t *testing.T) {
+	f := newFixture(t, true)
+	long := "spec/services/ui/trees/equipments_tree_config_spec.rb"
+	f.write(long, "x\n")
+	m := newUI(f) // 100 columns
+	if !strings.Contains(checkScreen(t, m), "equipments_tree_config_spec.rb") {
+		t.Errorf("name cut:\n%s", checkScreen(t, m))
+	}
+	if w := m.leftWidth(tabStatus); w <= 30 || w > 50 {
+		t.Errorf("left width %d", w)
+	}
+	f.write("short.txt", "x\n")
+	f.ok(os.Remove(f.Root + "/" + long))
+	drive(m, m.fetchStatus())
+	if w := m.leftWidth(tabStatus); w != 30 {
+		t.Errorf("short names: left width %d, want 30%%", w)
+	}
+	f.write("a/"+strings.Repeat("x", 80), "x\n")
+	drive(m, m.fetchStatus())
+	if w := m.leftWidth(tabStatus); w != 50 {
+		t.Errorf("long names: left width %d, want half", w)
+	}
+	checkScreen(t, m)
 }

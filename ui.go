@@ -535,13 +535,18 @@ func (m *model) diffFocused(t tab) bool {
 	return m.inDiff
 }
 
-// leftWidth is the width of the lists of tab t; a focused diff takes the
+// leftWidth is the width of the lists of tab t: wide enough to show the
+// files whole, between 30% and half of the window. A focused diff takes the
 // whole window.
 func (m *model) leftWidth(t tab) int {
 	if m.diffFocused(t) {
 		return 0
 	}
-	return max(20, min(m.width*3/10, 56))
+	need := m.log.files.width()
+	if t == tabStatus {
+		need = max(m.trees[Unstaged].width(), m.trees[Staged].width())
+	}
+	return max(20, min(need+2, m.width/2), m.width*3/10) // +2: the borders
 }
 
 func (m *model) View() string {
