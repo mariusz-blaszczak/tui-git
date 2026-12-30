@@ -282,12 +282,48 @@ func TestCommit(t *testing.T) {
 	f.write("b.txt", "2\n")
 	f.ok(f.StageAll())
 	t.Setenv("GIT_EDITOR", "echo message >")
-	if out, err := f.CommitCommand().CombinedOutput(); err != nil {
+	if out, err := f.CommitCommand(false).CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
 	f.expect("|")
 	if got := strings.TrimSpace(f.git("log", "-1", "--format=%s")); got != "message" {
 		t.Fatalf("subject = %q", got)
+	}
+
+	f.write("c.txt", "c\n")
+	f.ok(f.StageAll())
+	t.Setenv("GIT_EDITOR", "echo amended >")
+	if out, err := f.CommitCommand(true).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	f.expect("|")
+	if got := f.git("log", "--format=%s", "--name-only", "HEAD~1..HEAD"); !strings.Contains(got, "amended") || !strings.Contains(got, "b.txt") || !strings.Contains(got, "c.txt") {
+		t.Fatalf("amended commit = %q", got)
+	}
+	if n := strings.TrimSpace(f.git("rev-list", "--count", "HEAD")); n != "2" {
+		t.Fatalf("%s commits, want 2", n)
+	}
+}
+
+func TestPushedTo(t *testing.T) {
+	f := newFixture(t, false)
+	if f.HasCommits() {
+		t.Error("an empty repository has commits")
+	}
+	f.write("a", "a\n")
+	f.git("add", "a")
+	f.git("commit", "-qm", "a")
+	if _, ok := f.PushedTo(); ok || !f.HasCommits() {
+		t.Error("no upstream, yet pushed")
+	}
+	f.git("branch", "up")
+	f.git("branch", "--set-upstream-to=up")
+	if up, ok := f.PushedTo(); !ok || up != "up" {
+		t.Errorf("PushedTo = %q %v", up, ok)
+	}
+	f.git("commit", "-qm", "b", "--allow-empty")
+	if _, ok := f.PushedTo(); ok {
+		t.Error("a commit not on the upstream counts as pushed")
 	}
 }
 

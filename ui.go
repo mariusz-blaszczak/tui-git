@@ -101,6 +101,7 @@ type model struct {
 	cursor    [2]int      // a row of trees
 	listTop   [2]int
 	confirm   *target
+	amendOn   string // the upstream a pushed HEAD is on, while amending it waits for confirmation
 	errorText string
 	notice    string // shown in the footer until the next key press
 	allKeys   bool   // the footer lists every key, on as many rows as needed
@@ -342,6 +343,16 @@ func (m *model) handleKey(key string) tea.Cmd {
 		m.errorText = ""
 		return nil
 	}
+	if m.amendOn != "" {
+		switch key {
+		case "y", "enter":
+			m.amendOn = ""
+			return m.commit(true)
+		case "n", "esc", "q":
+			m.amendOn = ""
+		}
+		return nil
+	}
 	if m.confirm != nil {
 		es := m.confirm.entries
 		switch key {
@@ -457,19 +468,41 @@ func (m *model) handleKey(key string) tea.Cmd {
 			m.errorText = "nothing is staged"
 			return nil
 		}
-		m.busy = true
-		cmd := m.repo.CommitCommand()
-		// Keep hook and git errors: the terminal output vanishes with the redraw.
-		var stderr bytes.Buffer
-		cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
-		return tea.ExecProcess(cmd, func(err error) tea.Msg {
-			if err != nil {
-				err = fmt.Errorf("commit not created\n\n%s", cleanOutput(stderr.String()))
+		return m.commit(false)
+	case "A":
+		switch {
+		case !m.repo.HasCommits():
+			m.errorText = "nothing to amend yet"
+		case m.repo.Merging():
+			m.errorText = "finish the merge before amending"
+		default:
+			if up, ok := m.repo.PushedTo(); ok {
+				m.amendOn = up
+				return nil
 			}
-			return opMsg{err}
-		})
+			return m.commit(true)
+		}
 	}
 	return nil
+}
+
+// commit runs git commit, or git commit --amend, in the user's editor.
+func (m *model) commit(amend bool) tea.Cmd {
+	m.busy = true
+	cmd := m.repo.CommitCommand(amend)
+	// Keep hook and git errors: the terminal output vanishes with the redraw.
+	var stderr bytes.Buffer
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
+	what := "commit not created"
+	if amend {
+		what = "commit not amended"
+	}
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		if err != nil {
+			err = fmt.Errorf("%s\n\n%s", what, cleanOutput(stderr.String()))
+		}
+		return opMsg{err}
+	})
 }
 
 func (m *model) copy(text string) {
@@ -572,6 +605,9 @@ func (m *model) View() string {
 	switch {
 	case m.errorText != "":
 		body = overlay(body, m.dialog(boxH, colRed, "Error", m.errorText, "press any key"))
+	case m.amendOn != "":
+		text := "The last commit is already on " + cleanName(m.amendOn) + ".\nAmending rewrites it, and pushing then needs --force."
+		body = overlay(body, m.dialog(boxH, colYellow, "Amend", text, "⏎/y: amend   esc/n: cancel"))
 	case m.confirm != nil:
 		text := discardText(m.confirm)
 		body = overlay(body, m.dialog(boxH, colYellow, "Discard", text, "⏎/y: discard   esc/n: cancel"))
@@ -679,7 +715,7 @@ func (m *model) help() []string {
 	if m.section == Staged {
 		all = "a unstage all"
 	}
-	parts = append(parts, all, "c commit")
+	parts = append(parts, all, "c commit", "A amend")
 	if m.row() != nil {
 		parts = append(parts, "y copy path")
 	}

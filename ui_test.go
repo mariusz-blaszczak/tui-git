@@ -367,3 +367,27 @@ func TestOverlayKeepsBackground(t *testing.T) {
 		t.Errorf("right side lost its style: %q", got[0])
 	}
 }
+
+func TestUIAmendChecks(t *testing.T) {
+	m := newUI(newFixture(t, false))
+	press(m, "A")
+	if !strings.Contains(checkScreen(t, m), "nothing to amend yet") {
+		t.Error("amend without commits must explain itself")
+	}
+
+	f := newFixture(t, true)
+	f.git("branch", "up")
+	f.git("branch", "--set-upstream-to=up")
+	m = newUI(f)
+	if !strings.Contains(checkScreen(t, m), "A amend") {
+		t.Error("help misses A amend")
+	}
+	press(m, "A")
+	if s := checkScreen(t, m); !strings.Contains(s, "already on up") || !strings.Contains(s, "--force") {
+		t.Errorf("no warning for a pushed commit:\n%s", s)
+	}
+	press(m, "n")
+	if m.amendOn != "" || m.busy || strings.Contains(checkScreen(t, m), "already on up") {
+		t.Error("cancel did not close the warning")
+	}
+}

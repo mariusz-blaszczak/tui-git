@@ -391,9 +391,31 @@ func (r *Repo) Merging() bool {
 	return err == nil
 }
 
+// HasCommits reports whether HEAD points at a commit.
+func (r *Repo) HasCommits() bool {
+	_, err := r.run(nil, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+	return err == nil
+}
+
+// PushedTo returns the upstream branch when HEAD is already on it.
+func (r *Repo) PushedTo() (string, bool) {
+	up, err := r.run(nil, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+	if err != nil {
+		return "", false
+	}
+	if _, err := r.run(nil, "merge-base", "--is-ancestor", "HEAD", "@{upstream}"); err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(up), true
+}
+
 // CommitCommand opens the user's git editor, so it needs the terminal.
-func (r *Repo) CommitCommand() *exec.Cmd {
-	cmd := exec.Command("git", "commit")
+func (r *Repo) CommitCommand(amend bool) *exec.Cmd {
+	args := []string{"commit"}
+	if amend {
+		args = append(args, "--amend")
+	}
+	cmd := exec.Command("git", args...)
 	cmd.Dir = r.Root
 	return cmd
 }

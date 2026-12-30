@@ -18,6 +18,7 @@ the files in it.
 | `Enter` | stage / unstage the file or directory |
 | `a` | stage all, or unstage all when in the staged list |
 | `c` | commit in your git editor |
+| `A` | amend the last commit in your git editor, with what is staged; asks first if it is already pushed |
 | `D` | discard unstaged changes, with confirmation (new files go to the Trash) |
 | `i` | ignore an untracked file or directory: append its path to the root `.gitignore` |
 | `y` | copy the file or directory path, relative to the repository root |
