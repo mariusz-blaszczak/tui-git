@@ -269,6 +269,7 @@ func TestUICopyPath(t *testing.T) {
 	}
 	f.write("dir/zażółć x.txt", "1\n")
 	drive(m, m.fetchStatus())
+	press(m, "j") // past the directory row
 	for _, keys := range [][]string{{"y"}, {"l", "y"}} { // from the list and from the diff
 		copied = ""
 		press(m, keys...)
@@ -319,7 +320,7 @@ func TestUIIgnore(t *testing.T) {
 	}
 	f.write("a.go", "changed\n")
 	drive(m, m.fetchStatus())
-	press(m, "g", "i")
+	press(m, "G", "i") // a.go sorts after .gitignore
 	if !strings.Contains(checkScreen(t, m), "only untracked files") {
 		t.Error("ignoring a tracked file must explain itself")
 	}

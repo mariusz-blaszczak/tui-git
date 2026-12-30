@@ -95,11 +95,12 @@ type model struct {
 	statusSeq int
 	statusErr error
 
-	section   Section // list holding the selection
-	inDiff    bool    // keyboard focus is on the diff
-	cursor    [2]int
+	trees     [2]fileTree // the unstaged and staged lists
+	section   Section     // list holding the selection
+	inDiff    bool        // keyboard focus is on the diff
+	cursor    [2]int      // a row of trees
 	listTop   [2]int
-	confirm   *Entry
+	confirm   *target
 	errorText string
 	notice    string // shown in the footer until the next key press
 	allKeys   bool   // the footer lists every key, on as many rows as needed
@@ -120,39 +121,60 @@ func (m *model) fetchStatus() tea.Cmd {
 	}
 }
 
-func (m *model) list(s Section) []Entry {
-	if s == Staged {
-		return m.status.Staged
-	}
-	return m.status.Unstaged
+// target is what a key acts on: one file, or every file of a directory.
+type target struct {
+	path    string
+	dir     bool
+	entries []Entry
 }
 
-func (m *model) selected() *Entry {
-	l := m.list(m.section)
-	if c := m.cursor[m.section]; c < len(l) {
-		return &l[c]
+// blocker returns why check refuses t; for a directory it names the file.
+func (t *target) blocker(check func(Entry) error) error {
+	for _, e := range t.entries {
+		if err := check(e); err != nil {
+			if t.dir {
+				return fmt.Errorf("%s: %w", e.Path, err)
+			}
+			return err
+		}
 	}
 	return nil
 }
 
+func rowTarget(r *treeRow) *target {
+	if r == nil {
+		return nil
+	}
+	return &target{r.path, r.dir, r.entries}
+}
+
+func (m *model) rows(s Section) []treeRow { return m.trees[s].rows }
+
+// row is the selected row: a file or a directory.
+func (m *model) row() *treeRow { return m.trees[m.section].row(m.cursor[m.section]) }
+
+// selected is the selected file, nil when a directory is selected.
+func (m *model) selected() *Entry { return m.row().file() }
+
 func (m *model) applyStatus(st Status) {
-	var paths [2]string
+	var sel [2]*treeRow
 	for s := Unstaged; s <= Staged; s++ {
-		if l := m.list(s); m.cursor[s] < len(l) {
-			paths[s] = l[m.cursor[s]].Path
+		if r := m.trees[s].row(m.cursor[s]); r != nil {
+			sel[s] = r
 		}
 	}
 	m.status, m.loaded = st, true
+	m.trees[Unstaged].set(st.Unstaged)
+	m.trees[Staged].set(st.Staged)
 	for s := Unstaged; s <= Staged; s++ {
-		l := m.list(s)
-		m.cursor[s] = max(0, min(m.cursor[s], len(l)-1))
-		for i, e := range l {
-			if e.Path == paths[s] {
+		m.cursor[s] = max(0, min(m.cursor[s], len(m.rows(s))-1))
+		if sel[s] != nil {
+			if i := m.trees[s].find(*sel[s]); i >= 0 {
 				m.cursor[s] = i
 			}
 		}
 	}
-	if len(m.list(m.section)) == 0 && len(m.list(1-m.section)) > 0 {
+	if len(m.rows(m.section)) == 0 && len(m.rows(1-m.section)) > 0 {
 		m.section = 1 - m.section
 	}
 	if m.selected() == nil {
@@ -321,11 +343,11 @@ func (m *model) handleKey(key string) tea.Cmd {
 		return nil
 	}
 	if m.confirm != nil {
-		e := *m.confirm
+		es := m.confirm.entries
 		switch key {
 		case "y", "enter":
 			m.confirm = nil
-			return m.op(func() error { return m.repo.Discard(e) })
+			return m.op(func() error { return m.repo.Discard(es...) })
 		case "n", "esc", "q":
 			m.confirm = nil
 		}
@@ -364,17 +386,27 @@ func (m *model) handleKey(key string) tea.Cmd {
 	case "G", "end":
 		return m.move(1 << 30)
 	case "l", "right":
-		m.inDiff = m.selected() != nil
-	case "h", "left", "esc":
+		if r := m.row(); r != nil && r.dir {
+			m.trees[m.section].setCollapsed(m.cursor[m.section], false)
+		} else {
+			m.inDiff = r != nil
+		}
+	case "h", "left":
+		if m.inDiff {
+			m.inDiff = false
+		} else {
+			m.trees[m.section].setCollapsed(m.cursor[m.section], true)
+		}
+	case "esc":
 		m.inDiff = false
 	case "w", "tab":
-		if len(m.list(1-m.section)) > 0 {
+		if len(m.rows(1-m.section)) > 0 {
 			m.section, m.inDiff = 1-m.section, false
 			return m.syncStatus(false)
 		}
 	case "y":
-		if e := m.selected(); e != nil {
-			m.copy(e.Path)
+		if r := m.row(); r != nil {
+			m.copy(r.path)
 		}
 	case "f":
 		if m.pane().truncated {
@@ -384,42 +416,42 @@ func (m *model) handleKey(key string) tea.Cmd {
 	if m.busy {
 		return nil
 	}
-	e := m.selected()
+	t := rowTarget(m.row())
 	switch key {
 	case "enter":
-		if e == nil {
+		if t == nil {
 			return nil
 		}
-		entry := *e
-		if entry.Section == Staged {
-			return m.op(func() error { return m.repo.Unstage(entry) })
+		if m.section == Staged {
+			return m.op(func() error { return m.repo.Unstage(t.entries...) })
 		}
-		return m.op(func() error { return m.repo.Stage(entry) })
+		return m.op(func() error { return m.repo.Stage(t.entries...) })
 	case "a":
 		if m.section == Staged {
 			return m.op(m.repo.UnstageAll)
 		}
 		return m.op(m.repo.StageAll)
 	case "D":
-		if e == nil {
+		if t == nil {
 			return nil
 		}
-		if err := discardBlocker(*e); err != nil {
+		if err := t.blocker(discardBlocker); err != nil {
 			m.errorText = err.Error()
 			return nil
 		}
-		entry := *e
-		m.confirm = &entry
+		m.confirm = t
 	case "i":
-		if e == nil {
+		if t == nil {
 			return nil
 		}
-		if err := ignoreBlocker(*e); err != nil {
+		if err := t.blocker(ignoreBlocker); err != nil {
 			m.errorText = err.Error()
 			return nil
 		}
-		entry := *e
-		return m.op(func() error { return m.repo.Ignore(entry) })
+		if t.dir {
+			return m.op(func() error { return m.repo.IgnoreDir(t.path, t.entries) })
+		}
+		return m.op(func() error { return m.repo.Ignore(t.entries[0]) })
 	case "c":
 		if len(m.status.Staged) == 0 && !m.repo.Merging() {
 			m.errorText = "nothing is staged"
@@ -465,7 +497,7 @@ func (m *model) move(d int) tea.Cmd {
 		m.scrollDiff(d)
 		return nil
 	}
-	nu, total := len(m.status.Unstaged), len(m.status.Unstaged)+len(m.status.Staged)
+	nu, total := len(m.rows(Unstaged)), len(m.rows(Unstaged))+len(m.rows(Staged))
 	if total == 0 {
 		return nil
 	}
@@ -536,16 +568,33 @@ func (m *model) View() string {
 	case m.errorText != "":
 		body = overlay(body, m.dialog(boxH, colRed, "Error", m.errorText, "press any key"))
 	case m.confirm != nil:
-		text := "Discard unstaged changes in\n" + cleanName(m.confirm.Path) + "\n\nThis cannot be undone."
-		if m.confirm.trashes() {
-			text = "Move this file to the Trash?\n" + cleanName(m.confirm.Path)
-		}
+		text := discardText(m.confirm)
 		body = overlay(body, m.dialog(boxH, colYellow, "Discard", text, "⏎/y: discard   esc/n: cancel"))
 	}
 	for i, row := range footer {
 		footer[i] = bar(row, m.width)
 	}
 	return m.header() + "\n" + body + "\n" + strings.Join(footer, "\n")
+}
+
+func discardText(t *target) string {
+	if !t.dir {
+		if t.entries[0].trashes() {
+			return "Move this file to the Trash?\n" + cleanName(t.path)
+		}
+		return "Discard unstaged changes in\n" + cleanName(t.path) + "\n\nThis cannot be undone."
+	}
+	trash := 0
+	for _, e := range t.entries {
+		if e.trashes() {
+			trash++
+		}
+	}
+	text := fmt.Sprintf("Discard unstaged changes in all %d files in\n%s/\n\n", len(t.entries), cleanName(t.path))
+	if trash > 0 {
+		text += fmt.Sprintf("%d new files go to the Trash. ", trash)
+	}
+	return text + "This cannot be undone."
 }
 
 // footer returns the rows of the bottom bar. Keys that do not fit are hidden
@@ -606,13 +655,18 @@ func (m *model) help() []string {
 	if m.inDiff {
 		parts = []string{"jk scroll", "h back"}
 	}
-	if e := m.selected(); e != nil {
-		if e.Section == Staged {
+	if r := m.row(); r != nil {
+		if r.dir && r.collapsed {
+			parts = append(parts, "l expand")
+		} else if r.dir {
+			parts = append(parts, "h collapse")
+		}
+		if m.section == Staged {
 			parts = append(parts, "⏎ unstage")
 		} else {
 			parts = append(parts, "⏎ stage", "D discard")
 		}
-		if ignoreBlocker(*e) == nil {
+		if rowTarget(r).blocker(ignoreBlocker) == nil {
 			parts = append(parts, "i ignore")
 		}
 	}
@@ -621,7 +675,7 @@ func (m *model) help() []string {
 		all = "a unstage all"
 	}
 	parts = append(parts, all, "c commit")
-	if m.selected() != nil {
+	if m.row() != nil {
 		parts = append(parts, "y copy path")
 	}
 	if m.pane().truncated {
@@ -675,41 +729,19 @@ func scrollTop(cur, top, n, visible int) int {
 }
 
 func (m *model) listBox(s Section, h int) string {
-	l, w, visible := m.list(s), m.leftWidth(tabStatus), h-2
+	t, w, visible := &m.trees[s], m.leftWidth(tabStatus), h-2
 	cur := m.cursor[s]
-	top := scrollTop(cur, m.listTop[s], len(l), visible)
+	top := scrollTop(cur, m.listTop[s], len(t.rows), visible)
 	m.listTop[s] = top
 	var rows []string
-	for i := top; i < len(l) && i < top+visible; i++ {
-		rows = append(rows, listRow(l[i], w-2, s == m.section && i == cur))
+	for i := top; i < len(t.rows) && i < top+visible; i++ {
+		rows = append(rows, treeRowView(t.rows[i], w-2, s == m.section && i == cur))
 	}
 	name := "Unstaged"
 	if s == Staged {
 		name = "Staged"
 	}
-	return box(fmt.Sprintf("%s (%d)", name, len(l)), rows, w, h, s == m.section && !m.inDiff)
-}
-
-func listRow(e Entry, w int, selected bool) string {
-	col := colYellow
-	switch e.Code {
-	case 'A', '?':
-		col = colGreen
-	case 'D', 'U':
-		col = colRed
-	case 'R', 'C':
-		col = colAccent
-	}
-	name := cleanName(e.Path)
-	// Cut long paths on the left: the file name matters most.
-	if over := ansi.StringWidth(name) - (w - 3); over > 0 {
-		name = ansi.TruncateLeft(name, over+1, "…")
-	}
-	code, text := lipgloss.NewStyle().Foreground(col).Bold(true), lipgloss.NewStyle().Foreground(colText)
-	if selected {
-		code, text = code.Background(colSel), text.Background(colSel)
-	}
-	return code.Render(" "+string(e.Code)+" ") + text.Render(fit(name, w-3))
+	return box(fmt.Sprintf("%s (%d)", name, len(t.entries)), rows, w, h, s == m.section && !m.inDiff)
 }
 
 // diffBox draws the diff panel of the current tab. empty explains a panel
@@ -750,8 +782,8 @@ func (m *model) diffBox(h int, empty string) string {
 }
 
 func (m *model) statusDiffBox(h int) string {
-	empty := ""
-	if m.loaded {
+	empty := dirNote(m.row())
+	if empty == "" && m.loaded {
 		empty = "Nothing to commit, working tree clean"
 	}
 	return m.diffBox(h, empty)

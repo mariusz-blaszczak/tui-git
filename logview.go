@@ -36,7 +36,8 @@ type logView struct {
 	level      logLevel
 	detail     *CommitDetail // the opened commit, nil while it loads
 	detailSeq  int
-	fileCursor int
+	files      fileTree // the files of the opened commit
+	fileCursor int      // a row of files
 	fileTop    int
 }
 
@@ -119,14 +120,17 @@ func (m *model) logCommit() *Commit {
 	return nil
 }
 
-// logFile is the selected file of the opened commit.
-func (m *model) logFile() *Entry {
+// logRow is the selected row of the opened commit: a file or a directory.
+func (m *model) logRow() *treeRow {
 	l := &m.log
-	if l.level == levelCommits || l.detail == nil || l.fileCursor >= len(l.detail.Files) {
+	if l.level == levelCommits || l.detail == nil {
 		return nil
 	}
-	return &l.detail.Files[l.fileCursor]
+	return l.files.row(l.fileCursor)
 }
+
+// logFile is the selected file of the opened commit.
+func (m *model) logFile() *Entry { return m.logRow().file() }
 
 func (m *model) syncLog(full bool) tea.Cmd { return m.loadDiff(tabLog, m.logFile(), full) }
 
@@ -136,7 +140,7 @@ func (m *model) openCommit() tea.Cmd {
 		return nil
 	}
 	l := &m.log
-	l.level, l.detail, l.fileCursor, l.fileTop = levelFiles, nil, 0, 0
+	l.level, l.detail, l.files, l.fileCursor, l.fileTop = levelFiles, nil, fileTree{}, 0, 0
 	l.detailSeq++
 	m.panes[tabLog].reset()
 	seq, repo, hash := l.detailSeq, m.repo, c.Hash
@@ -163,6 +167,7 @@ func (m *model) applyDetail(msg detailMsg) tea.Cmd {
 		return m.closeCommit()
 	}
 	l.detail = &msg.d
+	l.files.set(msg.d.Files)
 	return m.syncLog(false)
 }
 
@@ -187,7 +192,9 @@ func (m *model) logKey(key string) tea.Cmd {
 		case levelCommits:
 			return m.openCommit()
 		case levelFiles:
-			if m.logFile() != nil {
+			if r := m.logRow(); r != nil && r.dir {
+				l.files.setCollapsed(l.fileCursor, false)
+			} else if r != nil {
 				l.level = levelDiff
 			}
 		}
@@ -196,7 +203,9 @@ func (m *model) logKey(key string) tea.Cmd {
 		case levelDiff:
 			l.level = levelFiles
 		case levelFiles:
-			return m.closeCommit()
+			if key == "esc" || !l.files.setCollapsed(l.fileCursor, true) {
+				return m.closeCommit()
+			}
 		}
 	case "b":
 		if l.level == levelCommits {
@@ -207,8 +216,8 @@ func (m *model) logKey(key string) tea.Cmd {
 			if c := m.logCommit(); c != nil {
 				m.copy(c.Hash)
 			}
-		} else if e := m.logFile(); e != nil {
-			m.copy(e.Path)
+		} else if r := m.logRow(); r != nil {
+			m.copy(r.path)
 		}
 	case "f":
 		if l.level != levelCommits && m.pane().truncated {
@@ -228,10 +237,10 @@ func (m *model) logMove(d int) tea.Cmd {
 		l.cursor = max(0, min(l.cursor+d, len(l.commits)-1))
 		return m.moreLog()
 	case levelFiles:
-		if l.detail == nil || len(l.detail.Files) == 0 {
+		if len(l.files.rows) == 0 {
 			return nil
 		}
-		l.fileCursor = max(0, min(l.fileCursor+d, len(l.detail.Files)-1))
+		l.fileCursor = max(0, min(l.fileCursor+d, len(l.files.rows)-1))
 		return m.syncLog(false)
 	}
 	m.scrollDiff(d)
@@ -256,7 +265,7 @@ func (m *model) logBody(h int) string {
 }
 
 func (m *model) logDiffBox(h int) string {
-	empty := ""
+	empty := dirNote(m.logRow())
 	if d := m.log.detail; d != nil && len(d.Files) == 0 {
 		empty = "No changes in this commit"
 	}
@@ -345,11 +354,11 @@ func (m *model) filesBox(h int) string {
 	title := "Files"
 	var rows []string
 	if l.detail != nil {
-		files := l.detail.Files
-		title = fmt.Sprintf("Files (%d)", len(files))
+		files := l.files.rows
+		title = fmt.Sprintf("Files (%d)", len(l.detail.Files))
 		l.fileTop = scrollTop(l.fileCursor, l.fileTop, len(files), visible)
 		for i := l.fileTop; i < len(files) && i < l.fileTop+visible; i++ {
-			rows = append(rows, listRow(files[i], w-2, i == l.fileCursor))
+			rows = append(rows, treeRowView(files[i], w-2, i == l.fileCursor))
 		}
 	}
 	return box(title, rows, w, h, l.level == levelFiles)
@@ -370,12 +379,19 @@ func (m *model) logHelp() []string {
 			parts = append(parts, "b hide refs")
 		}
 	case levelFiles:
-		parts = []string{"jk move", "l diff", "h back"}
+		switch r := m.logRow(); {
+		case r != nil && r.dir && !r.collapsed:
+			parts = []string{"jk move", "h collapse", "esc back"}
+		case r != nil && r.dir:
+			parts = []string{"jk move", "l expand", "h back"}
+		default:
+			parts = []string{"jk move", "l diff", "h back"}
+		}
 	default:
 		parts = []string{"jk scroll", "h back"}
 	}
 	if l.level != levelCommits {
-		if m.logFile() != nil {
+		if m.logRow() != nil {
 			parts = append(parts, "y copy path")
 		}
 		if m.pane().truncated {

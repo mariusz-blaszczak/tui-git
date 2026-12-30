@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -171,12 +172,42 @@ func stageBlocker(e Entry) error {
 	return nil
 }
 
-func (r *Repo) Stage(e Entry) error {
-	if err := stageBlocker(e); err != nil {
+// checkAll returns the first error of check among es. With more than one
+// entry the error names its file.
+func checkAll(es []Entry, check func(Entry) error) error {
+	for _, e := range es {
+		if err := check(e); err != nil {
+			if len(es) > 1 {
+				return fmt.Errorf("%s: %w", e.Path, err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// withPaths runs git with the paths of es, passed on stdin so that any number
+// of them fits.
+func (r *Repo) withPaths(es []Entry, args ...string) error {
+	var list strings.Builder
+	for _, e := range es {
+		for _, p := range e.paths() {
+			list.WriteString(p + "\x00")
+		}
+	}
+	if list.Len() == 0 {
+		return nil
+	}
+	_, err := r.run(strings.NewReader(list.String()), append(args, "--pathspec-from-file=-", "--pathspec-file-nul")...)
+	return err
+}
+
+// Stage stages the files; if any of them cannot be staged, none is.
+func (r *Repo) Stage(es ...Entry) error {
+	if err := checkAll(es, stageBlocker); err != nil {
 		return err
 	}
-	_, err := r.run(nil, append([]string{"add", "-A", "--"}, e.paths()...)...)
-	return err
+	return r.withPaths(es, "add", "-A")
 }
 
 // StageAll stages everything except conflicts and nested repositories.
@@ -185,26 +216,16 @@ func (r *Repo) StageAll() error {
 	if err != nil {
 		return err
 	}
-	var list strings.Builder
+	var es []Entry
 	for _, e := range st.Unstaged {
-		if stageBlocker(e) != nil {
-			continue
-		}
-		for _, p := range e.paths() {
-			list.WriteString(p + "\x00")
+		if stageBlocker(e) == nil {
+			es = append(es, e)
 		}
 	}
-	if list.Len() == 0 {
-		return nil
-	}
-	_, err = r.run(strings.NewReader(list.String()), "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul")
-	return err
+	return r.withPaths(es, "add", "-A")
 }
 
-func (r *Repo) Unstage(e Entry) error {
-	_, err := r.run(nil, append([]string{"reset", "-q", "--"}, e.paths()...)...)
-	return err
-}
+func (r *Repo) Unstage(es ...Entry) error { return r.withPaths(es, "reset", "-q") }
 
 // UnstageAll unstages every listed file. Paths are passed explicitly because a
 // plain `git reset` would also abort a merge in progress.
@@ -213,17 +234,7 @@ func (r *Repo) UnstageAll() error {
 	if err != nil {
 		return err
 	}
-	var list strings.Builder
-	for _, e := range st.Staged {
-		for _, p := range e.paths() {
-			list.WriteString(p + "\x00")
-		}
-	}
-	if list.Len() == 0 {
-		return nil
-	}
-	_, err = r.run(strings.NewReader(list.String()), "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul")
-	return err
+	return r.Unstage(st.Staged...)
 }
 
 func discardBlocker(e Entry) error {
@@ -244,32 +255,43 @@ func discardBlocker(e Entry) error {
 // unstaged list is `git add -N`: the index holds no content to restore from.
 func (e Entry) trashes() bool { return e.Untracked() || e.Code == 'A' }
 
-// Discard drops unstaged changes. Files without a version in git go to the Trash.
-func (r *Repo) Discard(e Entry) error {
-	if err := discardBlocker(e); err != nil {
+// Discard drops unstaged changes. Files without a version in git go to the
+// Trash. If any of the files cannot be discarded, none is.
+func (r *Repo) Discard(es ...Entry) error {
+	if err := checkAll(es, discardBlocker); err != nil {
 		return err
 	}
-	// The file may have changed state while the confirmation was open.
+	// The files may have changed state while the confirmation was open.
 	st, err := r.Status()
 	if err != nil {
 		return err
 	}
-	same := false
-	for _, cur := range st.Unstaged {
-		same = same || cur == e
+	var restore, trash []Entry
+	for _, e := range es {
+		if !slices.Contains(st.Unstaged, e) {
+			if len(es) > 1 {
+				return fmt.Errorf("%s changed state in the meantime; nothing was discarded", e.Path)
+			}
+			return errors.New("the file changed state in the meantime; nothing was discarded")
+		}
+		if e.trashes() {
+			trash = append(trash, e)
+		} else {
+			restore = append(restore, e)
+		}
 	}
-	if !same {
-		return errors.New("the file changed state in the meantime; nothing was discarded")
-	}
-	if !e.trashes() {
-		_, err := r.run(nil, "restore", "--worktree", "--", e.Path)
+	if err := r.withPaths(restore, "restore", "--worktree"); err != nil {
 		return err
 	}
-	if err := moveToTrash(filepath.Join(r.Root, e.Path)); err != nil {
-		return err
-	}
-	if e.Code == 'A' {
-		return r.Unstage(e)
+	for _, e := range trash {
+		if err := moveToTrash(filepath.Join(r.Root, e.Path)); err != nil {
+			return err
+		}
+		if e.Code == 'A' {
+			if err := r.Unstage(e); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -311,12 +333,25 @@ func (r *Repo) Ignore(e Entry) error {
 	if err := ignoreBlocker(e); err != nil {
 		return err
 	}
+	return r.appendIgnore(ignorePattern(e.Path))
+}
+
+// IgnoreDir appends a directory to the .gitignore in the repository root;
+// es are the files in it, which must all be untracked.
+func (r *Repo) IgnoreDir(dir string, es []Entry) error {
+	if err := checkAll(es, ignoreBlocker); err != nil {
+		return err
+	}
+	return r.appendIgnore(ignorePattern(dir) + "/")
+}
+
+func (r *Repo) appendIgnore(pattern string) error {
 	name := filepath.Join(r.Root, ".gitignore")
 	old, err := os.ReadFile(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	line := ignorePattern(e.Path) + "\n"
+	line := pattern + "\n"
 	if len(old) > 0 && old[len(old)-1] != '\n' {
 		line = "\n" + line
 	}
