@@ -523,14 +523,6 @@ func (m *model) View() string {
 	boxH := m.boxHeight()
 	var body string
 	switch {
-	case m.errorText != "":
-		body = m.dialog(boxH, colRed, "Error", m.errorText, "press any key")
-	case m.confirm != nil:
-		text := "Discard unstaged changes in\n" + cleanName(m.confirm.Path) + "\n\nThis cannot be undone."
-		if m.confirm.trashes() {
-			text = "Move this file to the Trash?\n" + cleanName(m.confirm.Path)
-		}
-		body = m.dialog(boxH, colYellow, "Discard", text, "⏎/y: discard   esc/n: cancel")
 	case m.tab == tabLog:
 		body = m.logBody(boxH)
 	case m.inDiff:
@@ -539,6 +531,16 @@ func (m *model) View() string {
 		top := boxH / 2
 		left := m.listBox(Unstaged, top) + "\n" + m.listBox(Staged, boxH-top)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, left, m.statusDiffBox(boxH))
+	}
+	switch {
+	case m.errorText != "":
+		body = overlay(body, m.dialog(boxH, colRed, "Error", m.errorText, "press any key"))
+	case m.confirm != nil:
+		text := "Discard unstaged changes in\n" + cleanName(m.confirm.Path) + "\n\nThis cannot be undone."
+		if m.confirm.trashes() {
+			text = "Move this file to the Trash?\n" + cleanName(m.confirm.Path)
+		}
+		body = overlay(body, m.dialog(boxH, colYellow, "Discard", text, "⏎/y: discard   esc/n: cancel"))
 	}
 	for i, row := range footer {
 		footer[i] = bar(row, m.width)
@@ -759,5 +761,32 @@ func (m *model) dialog(h int, col lipgloss.Color, title, text, hint string) stri
 	content := lipgloss.NewStyle().Bold(true).Foreground(col).Render(title) + "\n\n" + text + "\n\n" + mutedStyle.Render(hint)
 	d := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(col).
 		Foreground(colText).Padding(0, 2).Width(min(80, m.width-6)).MaxHeight(h).Render(content)
-	return lipgloss.Place(m.width, h, lipgloss.Center, lipgloss.Center, d)
+	return d
+}
+
+// overlay draws the popup centered over bg, keeping the rest of bg visible,
+// like the popups of gitui.
+func overlay(bg, popup string) string {
+	rows := strings.Split(bg, "\n")
+	lines := strings.Split(popup, "\n")
+	bgW := 0
+	for _, r := range rows {
+		bgW = max(bgW, ansi.StringWidth(r))
+	}
+	popW := 0
+	for _, l := range lines {
+		popW = max(popW, ansi.StringWidth(l))
+	}
+	top := max(0, (len(rows)-len(lines))/2)
+	left := max(0, (bgW-popW)/2)
+	for i, l := range lines {
+		y := top + i
+		if y >= len(rows) {
+			break
+		}
+		r := rows[y]
+		l = fit(l, popW)
+		rows[y] = fit(ansi.Truncate(r, left, ""), left) + "\x1b[0m" + l + "\x1b[0m" + ansi.TruncateLeft(r, left+popW, "")
+	}
+	return strings.Join(rows, "\n")
 }

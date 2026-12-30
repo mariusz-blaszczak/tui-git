@@ -159,8 +159,10 @@ func TestUIStageDiscardFlow(t *testing.T) {
 	press(m, "j", "enter") // down crosses into the staged list; unstage
 	f.expect("M a.go, M b.txt, ? new.txt |")
 	press(m, "g", "D")
-	if !strings.Contains(checkScreen(t, m), "cannot be undone") {
+	if screen := checkScreen(t, m); !strings.Contains(screen, "cannot be undone") {
 		t.Error("no confirmation")
+	} else if !strings.Contains(screen, "Unstaged (3)") || !strings.Contains(screen, "new.txt") {
+		t.Error("the popup hides the lists under it")
 	}
 	press(m, "n")
 	f.expect("M a.go, M b.txt, ? new.txt |")
@@ -343,5 +345,24 @@ func TestUIFooterHidesKeysThatDoNotFit(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 200, Height: 24})
 	if s := checkScreen(t, m); strings.Contains(s, ". more") || !strings.Contains(s, "q quit") {
 		t.Errorf("a wide window shows every key:\n%s", s)
+	}
+}
+
+func TestOverlayKeepsBackground(t *testing.T) {
+	red := "\x1b[31m"
+	bg := strings.Join([]string{
+		red + "aaaaaaaaaa" + "\x1b[0m",
+		red + "bbbbbbbbbb" + "\x1b[0m",
+		red + "cccccccccc" + "\x1b[0m",
+	}, "\n")
+	got := strings.Split(overlay(bg, "XX\nYY"), "\n")
+	want := []string{"aaaaXXaaaa", "bbbbYYbbbb", "cccccccccc"}
+	for i, w := range want {
+		if s := ansi.Strip(got[i]); s != w {
+			t.Errorf("row %d = %q, want %q", i, s, w)
+		}
+	}
+	if right := got[0][strings.Index(got[0], "XX"):]; !strings.Contains(right, red) {
+		t.Errorf("right side lost its style: %q", got[0])
 	}
 }
